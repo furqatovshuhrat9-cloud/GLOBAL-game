@@ -19,19 +19,7 @@ import {
   Trophy,
   X,
 } from 'lucide-react';
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDocs,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-} from 'firebase/firestore';
-import { db, handleFirestoreError, makeSafeId, OperationType } from '../lib/firebase';
+import { apiRequest, openRealtimeStream } from '../lib/api';
 import { buildStandaloneGameHtml, sanitizeExternalUrl } from '../lib/downloadGame';
 import { downloadGameCover } from '../lib/downloadCover';
 import { GENRE_META } from '../data/catalog';
@@ -122,27 +110,11 @@ export function GamePlayerModal({
 
       if (!profile) return;
       try {
-        await setDoc(doc(db, 'games', game.id, 'scores', profile.uid), {
-          userId: profile.uid,
-          displayName: profile.displayName,
-          handle: profile.username,
-          score: Math.floor(numeric),
-          updatedAt: serverTimestamp(),
+        const res = await apiRequest<{ scores: GameScore[] }>(`/api/games/${game.id}/scores`, {
+          method: 'POST',
+          body: { score: Math.floor(numeric) },
         });
-        setScores((prev) => {
-          const rest = prev.filter((s) => s.userId !== profile.uid);
-          const next = [
-            ...rest,
-            {
-              id: profile.uid,
-              userId: profile.uid,
-              displayName: profile.displayName,
-              handle: profile.username,
-              score: Math.floor(numeric),
-            },
-          ];
-          return next.sort((a, b) => b.score - a.score).slice(0, 20);
-        });
+        setScores(res.scores);
       } catch (err) {
         console.warn('Score sync skipped:', err);
       }
@@ -152,37 +124,48 @@ export function GamePlayerModal({
   }, [game.id, profile, onNotify]);
 
   useEffect(() => {
-    const cQ = query(
-      collection(db, 'games', game.id, 'comments'),
-      orderBy('createdAt', 'desc'),
-      limit(30)
-    );
-    const unsubComments = onSnapshot(
-      cQ,
-      (snap) => {
-        setComments(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<GameComment, 'id'>) })));
-      },
-      (err) => {
-        console.warn('Comments live listener skipped:', err);
+    let active = true;
+    let closeStream: (() => void) | null = null;
+
+    const loadComments = async () => {
+      try {
+        const res = await apiRequest<{ comments: GameComment[] }>(
+          `/api/games/${game.id}/comments`
+        );
+        if (active) setComments(res.comments);
+      } catch (err) {
+        console.warn('Comments read skipped:', err);
       }
-    );
+    };
 
     const loadScores = async () => {
       try {
-        const sQ = query(
-          collection(db, 'games', game.id, 'scores'),
-          orderBy('score', 'desc'),
-          limit(20)
-        );
-        const sSnap = await getDocs(sQ);
-        setScores(sSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<GameScore, 'id'>) })));
+        const res = await apiRequest<{ scores: GameScore[] }>(`/api/games/${game.id}/scores`);
+        if (active) setScores(res.scores);
       } catch (err) {
         console.warn('Scores read skipped:', err);
       }
     };
-    loadScores();
 
-    return () => unsubComments();
+    void loadComments();
+    void loadScores();
+
+    void openRealtimeStream({
+      comments_updated: (payload) => {
+        const p = payload as { gameId?: string };
+        if (p?.gameId === game.id) {
+          void loadComments();
+        }
+      },
+    }).then((unsub) => {
+      if (active) closeStream = unsub;
+      else unsub();
+    });
+
+    return () => {
+      active = false;
+      closeStream?.();
+    };
   }, [game.id]);
 
   const handleToggleFullscreen = async () => {
@@ -212,47 +195,23 @@ export function GamePlayerModal({
     const clean = commentText.trim();
     if (!clean) return;
     setSubmitting(true);
-    const cid = makeSafeId('cmt');
-    const path = `games/${game.id}/comments`;
     try {
-      await setDoc(doc(db, path, cid), {
-        authorId: profile.uid,
-        authorName: profile.displayName.slice(0, 40),
-        authorHandle: profile.username.slice(0, 24),
-        text: clean.slice(0, 300),
-        rating,
-        createdAt: serverTimestamp(),
-      });
-
-      // Notify game owner when another user leaves feedback/comment
-      let notifiedOwner = false;
-      let notifyFailed = false;
-      if (game.authorId && game.authorId !== profile.uid) {
-        try {
-          await setDoc(doc(db, 'users', game.authorId, 'notifications', makeSafeId('nt')), {
-            title: `${game.title.slice(0, 48)}: yangi fikr (${rating}/5)`.slice(0, 80),
-            body: `${profile.displayName} (@${profile.username}): ${clean}`.slice(0, 200),
-            category: 'game',
-            read: false,
-            createdAt: serverTimestamp(),
-          });
-          notifiedOwner = true;
-        } catch (nErr) {
-          console.error('Owner comment notification failed:', nErr);
-          notifyFailed = true;
+      const res = await apiRequest<{ comment: GameComment; notifiedOwner: boolean }>(
+        `/api/games/${game.id}/comments`,
+        {
+          method: 'POST',
+          body: { text: clean.slice(0, 300), rating },
         }
-      }
-
+      );
+      setComments((prev) => [res.comment, ...prev.filter((c) => c.id !== res.comment.id)]);
       setCommentText('');
-      if (notifiedOwner) {
-        onNotify('Fikringiz saqlandi va muallifga xabar yuborildi!');
-      } else if (notifyFailed) {
-        onNotify('Fikr saqlandi, lekin muallifga xabar yuborib bo‘lmadi.');
+      if (res.notifiedOwner) {
+        onNotify('Fikringiz saqlandi va muallifga jonli xabar yuborildi!');
       } else {
-        onNotify('O‘z loyihangizga fikr qoldirildi (boshqalar yozsa sizga bildirishnoma keladi).');
+        onNotify('O‘z loyihangizga fikr qoldirildi (boshqalar yozsa sizga xabar keladi).');
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `${path}/${cid}`);
+      onNotify(err instanceof Error ? err.message : 'Izoh yuborishda xatolik');
     } finally {
       setSubmitting(false);
     }
@@ -685,15 +644,14 @@ export function GamePlayerModal({
                                   type="button"
                                   onClick={async () => {
                                     try {
-                                      await deleteDoc(doc(db, 'games', game.id, 'comments', c.id));
+                                      await apiRequest(
+                                        `/api/games/${game.id}/comments/${c.id}`,
+                                        { method: 'DELETE' }
+                                      );
                                       setComments((prev) => prev.filter((item) => item.id !== c.id));
                                       onNotify('Izoh o‘chirildi');
                                     } catch (err) {
-                                      handleFirestoreError(
-                                        err,
-                                        OperationType.DELETE,
-                                        `games/${game.id}/comments/${c.id}`
-                                      );
+                                      onNotify(err instanceof Error ? err.message : 'Xatolik');
                                     }
                                   }}
                                   className="text-slate-400 hover:text-rose-600"

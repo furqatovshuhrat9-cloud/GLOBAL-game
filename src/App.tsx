@@ -1,44 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  getRedirectResult,
-  onAuthStateChanged,
-  signInWithPopup,
-  signInWithRedirect,
-  signOut,
-  type User,
-} from 'firebase/auth';
-import { AlertTriangle, Bell, Copy, ExternalLink, RefreshCw, X } from 'lucide-react';
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocs,
-  increment,
-  limit,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-  writeBatch,
-} from 'firebase/firestore';
-import {
-  auth,
-  db,
-  getAuthErrorDetails,
-  googleProvider,
-  handleFirestoreError,
-  isRunningInIframe,
-  makeSafeId,
-  OperationType,
-  testConnection,
-  type AuthErrorDetails,
-} from './lib/firebase';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Bell, ExternalLink } from 'lucide-react';
+import { apiRequest, openRealtimeStream, setSessionToken } from './lib/api';
 import { downloadGameToDevice } from './lib/downloadGame';
 import { TRANSLATIONS } from './lib/i18n';
-import { DEFAULT_AVATAR, type ShopCatalogItem } from './data/catalog';
+import type { ShopCatalogItem } from './data/catalog';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { DiscoverView } from './components/DiscoverView';
 import { GamePlayerModal } from './components/GamePlayerModal';
@@ -47,6 +12,7 @@ import { ShopView } from './components/ShopView';
 import { SocialView } from './components/SocialView';
 import { ProfileView } from './components/ProfileView';
 import { OfflineBanner } from './components/PWAInstallButton';
+import { AuthModal } from './components/AuthModal';
 import type {
   AppView,
   CoinTransaction,
@@ -67,32 +33,20 @@ function todayKey(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-function getTimestampMs(val: unknown): number {
-  if (!val) return 0;
-  if (
-    typeof val === 'object' &&
-    val !== null &&
-    'toMillis' in val &&
-    typeof (val as { toMillis: () => number }).toMillis === 'function'
-  ) {
-    return (val as { toMillis: () => number }).toMillis();
-  }
-  return 0;
-}
-
-function makeUsername(user: User): string {
-  const base = (user.email?.split('@')[0] || user.displayName || 'player')
-    .replace(/[^a-zA-Z0-9_]/g, '')
-    .slice(0, 16);
-  const suffix = user.uid.slice(0, 4).replace(/[^a-zA-Z0-9]/g, 'x');
-  const full = `${base || 'player'}_${suffix}`;
-  return full.length < 3 ? `player_${suffix}` : full.slice(0, 24);
+interface WorkspaceResponse {
+  token?: string;
+  profile: PublicProfile;
+  account: PrivateAccount;
+  myGames: GameRecord[];
+  favorites: FavoriteGame[];
+  purchasedGames: PurchasedGame[];
+  inventory: InventoryItem[];
+  transactions: CoinTransaction[];
+  notifications: NotificationItem[];
 }
 
 function AppInner() {
   const [view, setView] = useState<AppView>('discover');
-  const [authReady, setAuthReady] = useState(false);
-  const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<PublicProfile | null>(null);
   const [account, setAccount] = useState<PrivateAccount | null>(null);
 
@@ -110,11 +64,11 @@ function AppInner() {
   const [playingGame, setPlayingGame] = useState<GameRecord | null>(null);
   const [studioInitialGame, setStudioInitialGame] = useState<GameRecord | null>(null);
   const [profileInitialTab, setProfileInitialTab] = useState<'inbox' | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
-  const [authError, setAuthError] = useState<AuthErrorDetails | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
-  const seenNotifsRef = useRef<Set<string>>(new Set());
-  const notifsReadyRef = useRef(false);
+
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     try {
       return localStorage.getItem('bf_theme') === 'dark' ? 'dark' : 'light';
@@ -130,8 +84,6 @@ function AppInner() {
       return 'uz';
     }
   });
-  const initialThemeRef = useRef<'light' | 'dark'>(theme);
-  const initialLangRef = useRef<LangCode>(lang);
 
   const t = TRANSLATIONS[lang];
 
@@ -139,7 +91,7 @@ function AppInner() {
     setToast(msg);
     window.setTimeout(() => {
       setToast((curr) => (curr === msg ? null : curr));
-    }, 3200);
+    }, 3400);
   }, []);
 
   useEffect(() => {
@@ -147,7 +99,7 @@ function AppInner() {
     try {
       localStorage.setItem('bf_theme', theme);
     } catch {
-      // ignore storage errors
+      // ignore
     }
   }, [theme]);
 
@@ -156,190 +108,76 @@ function AppInner() {
     try {
       localStorage.setItem('bf_lang', lang);
     } catch {
-      // ignore storage errors
+      // ignore
     }
   }, [lang]);
 
-  useEffect(() => {
-    testConnection();
+  const fetchPublicGames = useCallback(async () => {
+    try {
+      const res = await apiRequest<{ games: GameRecord[] }>('/api/games');
+      setGames(res.games);
+      setPlayingGame((curr) => {
+        if (!curr) return null;
+        return res.games.find((g) => g.id === curr.id) || curr;
+      });
+    } catch (err) {
+      console.warn('Public games fetch error:', err);
+    } finally {
+      setLoadingGames(false);
+    }
   }, []);
 
-  // Real-time global public games feed — visible worldwide immediately without refresh
   useEffect(() => {
-    setLoadingGames(true);
-    const q = query(collection(db, 'games'), where('visibility', '==', 'public'), limit(100));
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const list = snap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<GameRecord, 'id'>) }))
-          .sort((a, b) => getTimestampMs(b.createdAt) - getTimestampMs(a.createdAt));
-        setGames(list);
-        setLoadingGames(false);
-        setPlayingGame((curr) => {
-          if (!curr) return null;
-          const updated = list.find((g) => g.id === curr.id);
-          return updated ? updated : curr;
-        });
+    void fetchPublicGames();
+  }, [fetchPublicGames]);
+
+  // Real-time SSE stream for global games & live developer notifications
+  useEffect(() => {
+    let active = true;
+    let closeStream: (() => void) | null = null;
+    void openRealtimeStream({
+      games_updated: () => {
+        void fetchPublicGames();
       },
-      (err) => {
-        console.warn('Public games live listener error:', err);
-        setLoadingGames(false);
-      }
-    );
-    return () => unsub();
-  }, []);
-
-  const loadUserWorkspace = useCallback(async (u: User) => {
-    const pubRef = doc(db, 'publicProfiles', u.uid);
-    const privRef = doc(db, 'privateAccounts', u.uid);
-
-    let pubSnap = await getDoc(pubRef);
-    let privSnap = await getDoc(privRef);
-
-    if (!pubSnap.exists()) {
-      const newProfile: PublicProfile = {
-        uid: u.uid,
-        username: makeUsername(u),
-        displayName: (u.displayName || 'BloxForge O‘yinchisi').slice(0, 40),
-        bio: '',
-        statusMessage: '',
-        country: 'O‘zbekiston',
-        avatarConfig: DEFAULT_AVATAR,
-        level: 1,
-        xp: 0,
-        gamesCount: 0,
-        friendsCount: 0,
-        badges: [],
-        equippedItems: [],
-      };
-      try {
-        await setDoc(pubRef, {
-          ...newProfile,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, `publicProfiles/${u.uid}`);
-      }
-      pubSnap = await getDoc(pubRef);
-    }
-
-    if (!privSnap.exists()) {
-      const newAcc: PrivateAccount = {
-        uid: u.uid,
-        email: (u.email || '').slice(0, 160),
-        forgeCoins: 0,
-        lastDailyClaim: '',
-        privacyProfile: 'public',
-        privacyMessages: 'friends',
-        privacyInventory: 'public',
-        parentalMode: false,
-        soundEnabled: true,
-        themeMode: initialThemeRef.current,
-        preferredLang: initialLangRef.current,
-      };
-      try {
-        await setDoc(privRef, { ...newAcc, updatedAt: serverTimestamp() });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, `privateAccounts/${u.uid}`);
-      }
-      privSnap = await getDoc(privRef);
-    }
-
-    const loadedProfile = pubSnap.data() as PublicProfile;
-    const loadedAccount = privSnap.data() as PrivateAccount;
-    setProfile(loadedProfile);
-    setAccount(loadedAccount);
-    if (loadedAccount.themeMode) setTheme(loadedAccount.themeMode);
-    if (
-      loadedAccount.preferredLang === 'uz' ||
-      loadedAccount.preferredLang === 'en' ||
-      loadedAccount.preferredLang === 'ru'
-    ) {
-      setLang(loadedAccount.preferredLang);
-    }
-
-    const [myGamesSnap, favSnap, purchasedSnap, invSnap, txSnap] = await Promise.all([
-      getDocs(query(collection(db, 'games'), where('authorId', '==', u.uid), limit(50))),
-      getDocs(query(collection(db, 'users', u.uid, 'favorites'), limit(50))),
-      getDocs(query(collection(db, 'users', u.uid, 'purchasedGames'), limit(50))),
-      getDocs(query(collection(db, 'users', u.uid, 'inventory'), limit(50))),
-      getDocs(query(collection(db, 'users', u.uid, 'transactions'), limit(30))),
-    ]);
-
-    setMyGames(
-      myGamesSnap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<GameRecord, 'id'>) }))
-        .sort((a, b) => getTimestampMs(b.createdAt) - getTimestampMs(a.createdAt))
-    );
-    setFavorites(favSnap.docs.map((d) => d.data() as FavoriteGame));
-    setPurchasedGames(purchasedSnap.docs.map((d) => d.data() as PurchasedGame));
-    setInventory(invSnap.docs.map((d) => d.data() as InventoryItem));
-    setTransactions(
-      txSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CoinTransaction, 'id'>) }))
-    );
-  }, []);
-
-  // Real-time notifications listener for the signed-in user/developer
-  useEffect(() => {
-    seenNotifsRef.current = new Set();
-    notifsReadyRef.current = false;
-    if (!user) {
-      setNotifications([]);
-      return;
-    }
-    const q = query(collection(db, 'users', user.uid, 'notifications'), limit(50));
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const list = snap.docs
-          .map((d) => ({ id: d.id, ...(d.data() as Omit<NotificationItem, 'id'>) }))
-          .sort((a, b) => getTimestampMs(b.createdAt) - getTimestampMs(a.createdAt));
-
-        if (!notifsReadyRef.current) {
-          seenNotifsRef.current = new Set(list.map((n) => n.id));
-          notifsReadyRef.current = true;
-        } else {
-          const fresh = list.find((n) => !seenNotifsRef.current.has(n.id) && !n.read);
-          list.forEach((n) => seenNotifsRef.current.add(n.id));
-          if (fresh) {
-            notify(`Yangi xabar: ${fresh.title}`);
-          }
-        }
-        setNotifications(list);
+      notification: (payload) => {
+        const note = payload as NotificationItem;
+        if (!note || !note.id) return;
+        setNotifications((prev) =>
+          prev.some((n) => n.id === note.id) ? prev : [note, ...prev]
+        );
+        notify(`Yangi xabar: ${note.title}`);
       },
-      (err) => {
-        console.warn('Notifications live listener error:', err);
-      }
-    );
-    return () => unsub();
-  }, [user, notify]);
-
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (u) => {
-      setUser(u);
-      setAuthReady(true);
-      if (u) {
-        try {
-          await loadUserWorkspace(u);
-        } catch (err) {
-          console.error('Account load failed:', err);
-        }
-      } else {
-        setProfile(null);
-        setAccount(null);
-        setMyGames([]);
-        setFavorites([]);
-        setPurchasedGames([]);
-        setInventory([]);
-        setTransactions([]);
-        setNotifications([]);
-        setLikedIds(new Set());
-      }
+    }).then((unsub) => {
+      if (active) closeStream = unsub;
+      else unsub();
     });
-    return unsub;
-  }, [loadUserWorkspace]);
+    return () => {
+      active = false;
+      closeStream?.();
+    };
+  }, [profile?.uid, fetchPublicGames, notify]);
+
+  const applyWorkspace = (data: WorkspaceResponse) => {
+    if (data.token) {
+      setSessionToken(data.token);
+    }
+    setProfile(data.profile);
+    setAccount(data.account);
+    setMyGames(data.myGames);
+    setFavorites(data.favorites);
+    setPurchasedGames(data.purchasedGames);
+    setInventory(data.inventory);
+    setTransactions(data.transactions);
+    setNotifications(data.notifications);
+    if (data.account.themeMode) setTheme(data.account.themeMode);
+    if (
+      data.account.preferredLang === 'uz' ||
+      data.account.preferredLang === 'en' ||
+      data.account.preferredLang === 'ru'
+    ) {
+      setLang(data.account.preferredLang);
+    }
+  };
 
   const favoriteIds = useMemo(() => new Set(favorites.map((f) => f.gameId)), [favorites]);
   const purchasedIds = useMemo(() => new Set(purchasedGames.map((p) => p.gameId)), [purchasedGames]);
@@ -350,109 +188,108 @@ function AppInner() {
   );
   const canClaimDaily = Boolean(account && account.lastDailyClaim !== todayKey());
 
-  useEffect(() => {
-    void getRedirectResult(auth)
-      .then((res) => {
-        if (res?.user) {
-          notify('Akkountga muvaffaqiyatli kirdingiz!');
-        }
-      })
-      .catch((err) => {
-        console.error('Redirect auth error:', err);
-        setAuthError(getAuthErrorDetails(err));
-      });
-  }, [notify]);
-
-  const handleRedirectSignIn = async () => {
+  const handleOpenAuth = () => {
     setAuthError(null);
+    setAuthModalOpen(true);
+  };
+
+  const handleQuickSignIn = async (displayName: string) => {
     setSigningIn(true);
+    setAuthError(null);
     try {
-      await signInWithRedirect(auth, googleProvider);
+      const data = await apiRequest<WorkspaceResponse>('/api/auth/quick', {
+        method: 'POST',
+        body: { displayName },
+      });
+      applyWorkspace(data);
+      setAuthModalOpen(false);
+      notify(`Xush kelibsiz, ${data.profile.displayName}! Endi baza va chat ochiq.`);
     } catch (err) {
-      console.error('Redirect start error:', err);
-      const details = getAuthErrorDetails(err);
-      setAuthError(details);
-      notify(details.title);
+      setAuthError(err instanceof Error ? err.message : 'Kirishda xatolik');
+    } finally {
       setSigningIn(false);
     }
   };
 
-  const handleSignIn = async () => {
-    if (signingIn) return;
-    setAuthError(null);
+  const handleRegister = async (
+    displayName: string,
+    username: string,
+    email: string,
+    password: string
+  ) => {
     setSigningIn(true);
+    setAuthError(null);
     try {
-      await signInWithPopup(auth, googleProvider);
-      notify('Akkountga muvaffaqiyatli kirdingiz!');
+      const data = await apiRequest<WorkspaceResponse>('/api/auth/register', {
+        method: 'POST',
+        body: { displayName, username, email, password },
+      });
+      applyWorkspace(data);
+      setAuthModalOpen(false);
+      notify(`Yangi global akkount ochildi: @${data.profile.username}`);
     } catch (err) {
-      console.error('Auth error:', err);
-      const details = getAuthErrorDetails(err);
-      if (details.code === 'auth/popup-blocked' && !isRunningInIframe()) {
-        try {
-          await signInWithRedirect(auth, googleProvider);
-          return;
-        } catch (redirectErr) {
-          console.error('Fallback redirect error:', redirectErr);
-          const rd = getAuthErrorDetails(redirectErr);
-          setAuthError(rd);
-          notify(rd.title);
-          return;
-        }
-      }
-      setAuthError(details);
-      notify(details.title);
+      setAuthError(err instanceof Error ? err.message : 'Ro‘yxatdan o‘tishda xatolik');
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleLogin = async (identifier: string, password: string) => {
+    setSigningIn(true);
+    setAuthError(null);
+    try {
+      const data = await apiRequest<WorkspaceResponse>('/api/auth/login', {
+        method: 'POST',
+        body: { identifier, password },
+      });
+      applyWorkspace(data);
+      setAuthModalOpen(false);
+      notify(`Xush kelibsiz, ${data.profile.displayName}!`);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Login yoki parol noto‘g‘ri');
     } finally {
       setSigningIn(false);
     }
   };
 
   const handleSignOut = async () => {
-    await signOut(auth);
+    await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    setSessionToken(null);
+    setProfile(null);
+    setAccount(null);
+    setMyGames([]);
+    setFavorites([]);
+    setPurchasedGames([]);
+    setInventory([]);
+    setTransactions([]);
+    setNotifications([]);
+    setLikedIds(new Set());
     notify('Akkountdan chiqdingiz');
     setView('discover');
   };
 
-  const grantBadge = async (badgeId: string) => {
-    if (!profile || profile.badges.includes(badgeId)) return;
-    const nextBadges = [...profile.badges, badgeId].slice(0, 40);
-    await updateDoc(doc(db, 'publicProfiles', profile.uid), {
-      badges: nextBadges,
-      updatedAt: serverTimestamp(),
-    });
-    setProfile((p) => (p ? { ...p, badges: nextBadges } : p));
-  };
-
   const handlePlayGame = async (game: GameRecord) => {
     setPlayingGame(game);
-    if (!profile) return;
-
-    try {
-      const likeSnap = await getDoc(doc(db, 'games', game.id, 'likes', profile.uid));
-      setLikedIds((prev) => {
-        const next = new Set(prev);
-        if (likeSnap.exists()) next.add(game.id);
-        else next.delete(game.id);
-        return next;
-      });
-    } catch (err) {
-      console.warn('Like status check skip:', err);
+    if (profile) {
+      apiRequest<{ liked: boolean }>(`/api/games/${game.id}/liked`)
+        .then((r) => {
+          setLikedIds((prev) => {
+            const next = new Set(prev);
+            if (r.liked) next.add(game.id);
+            else next.delete(game.id);
+            return next;
+          });
+        })
+        .catch(() => {});
     }
-
     if (game.visibility === 'public') {
-      try {
-        await updateDoc(doc(db, 'games', game.id), { playsCount: increment(1) });
-        setGames((prev) =>
-          prev.map((g) => (g.id === game.id ? { ...g, playsCount: g.playsCount + 1 } : g))
-        );
-        setMyGames((prev) =>
-          prev.map((g) => (g.id === game.id ? { ...g, playsCount: g.playsCount + 1 } : g))
-        );
-        setPlayingGame((curr) =>
-          curr && curr.id === game.id ? { ...curr, playsCount: curr.playsCount + 1 } : curr
-        );
-      } catch (err) {
-        console.warn('Play count skip:', err);
-      }
+      apiRequest<{ game: GameRecord }>(`/api/games/${game.id}/play`, { method: 'POST' })
+        .then((r) => {
+          setGames((prev) => prev.map((g) => (g.id === game.id ? r.game : g)));
+          setMyGames((prev) => prev.map((g) => (g.id === game.id ? r.game : g)));
+          setPlayingGame((curr) => (curr && curr.id === game.id ? r.game : curr));
+        })
+        .catch(() => {});
     }
   };
 
@@ -464,103 +301,64 @@ function AppInner() {
       setPlayingGame(game);
       return;
     }
-
     downloadGameToDevice(game);
     notify(`"${game.title}" telefonga oflayn HTML fayl sifatida yuklandi!`);
-    if (profile) {
-      try {
-        await grantBadge('mobile_pro');
-        if (game.visibility === 'public') {
-          await updateDoc(doc(db, 'games', game.id), { downloadsCount: increment(1) });
-          setGames((prev) =>
-            prev.map((g) => (g.id === game.id ? { ...g, downloadsCount: g.downloadsCount + 1 } : g))
-          );
-          setPlayingGame((curr) =>
-            curr && curr.id === game.id
-              ? { ...curr, downloadsCount: curr.downloadsCount + 1 }
-              : curr
-          );
-        }
-      } catch (err) {
-        console.warn('Download stat skip:', err);
-      }
-    }
+    apiRequest<{ game: GameRecord; profile: PublicProfile | null }>(
+      `/api/games/${game.id}/download`,
+      { method: 'POST' }
+    )
+      .then((r) => {
+        if (r.profile) setProfile(r.profile);
+        setGames((prev) => prev.map((g) => (g.id === game.id ? r.game : g)));
+        setPlayingGame((curr) => (curr && curr.id === game.id ? r.game : curr));
+      })
+      .catch(() => {});
   };
 
   const handleToggleLike = async (game: GameRecord) => {
     if (!profile) {
-      handleSignIn();
+      handleOpenAuth();
       return;
     }
     if (game.visibility !== 'public') {
       notify('Faqat ommaviy loyihalarga like bosish mumkin');
       return;
     }
-    const already = likedIds.has(game.id);
-    const nextSet = new Set(likedIds);
-    already ? nextSet.delete(game.id) : nextSet.add(game.id);
-    setLikedIds(nextSet);
-
     try {
-      const ref = doc(db, 'games', game.id, 'likes', profile.uid);
-      const delta = already ? -1 : 1;
-      const nextCount = Math.max(0, game.likesCount + delta);
-      if (already) {
-        await deleteDoc(ref);
-        if (game.likesCount > 0) {
-          await updateDoc(doc(db, 'games', game.id), { likesCount: increment(-1) });
-        }
-      } else {
-        await setDoc(ref, { userId: profile.uid, createdAt: serverTimestamp() });
-        await updateDoc(doc(db, 'games', game.id), { likesCount: increment(1) });
-      }
-      setGames((prev) => prev.map((g) => (g.id === game.id ? { ...g, likesCount: nextCount } : g)));
-      setMyGames((prev) => prev.map((g) => (g.id === game.id ? { ...g, likesCount: nextCount } : g)));
+      const r = await apiRequest<{ liked: boolean; likesCount: number }>(
+        `/api/games/${game.id}/like`,
+        { method: 'POST' }
+      );
+      setLikedIds((prev) => {
+        const next = new Set(prev);
+        if (r.liked) next.add(game.id);
+        else next.delete(game.id);
+        return next;
+      });
+      setGames((prev) => prev.map((g) => (g.id === game.id ? { ...g, likesCount: r.likesCount } : g)));
+      setMyGames((prev) => prev.map((g) => (g.id === game.id ? { ...g, likesCount: r.likesCount } : g)));
       setPlayingGame((curr) =>
-        curr && curr.id === game.id ? { ...curr, likesCount: nextCount } : curr
+        curr && curr.id === game.id ? { ...curr, likesCount: r.likesCount } : curr
       );
     } catch (err) {
-      setLikedIds((prev) => {
-        const revert = new Set(prev);
-        already ? revert.add(game.id) : revert.delete(game.id);
-        return revert;
-      });
-      handleFirestoreError(err, OperationType.WRITE, `games/${game.id}/likes/${profile.uid}`);
+      notify(err instanceof Error ? err.message : 'Xatolik');
     }
   };
 
   const handleToggleFavorite = async (game: GameRecord) => {
     if (!profile) {
-      handleSignIn();
+      handleOpenAuth();
       return;
     }
-    const already = favoriteIds.has(game.id);
-    const favRef = doc(db, 'users', profile.uid, 'favorites', game.id);
     try {
-      if (already) {
-        await deleteDoc(favRef);
-        setFavorites((prev) => prev.filter((f) => f.gameId !== game.id));
-        if (game.visibility === 'public' && game.favoritesCount > 0) {
-          await updateDoc(doc(db, 'games', game.id), { favoritesCount: increment(-1) });
-        }
-        notify('Sevimlilardan olib tashlandi');
-      } else {
-        const entry: FavoriteGame = {
-          gameId: game.id,
-          title: game.title.slice(0, 64),
-          genre: game.genre,
-          coverKey: game.coverKey,
-          authorName: game.authorName.slice(0, 40),
-        };
-        await setDoc(favRef, { ...entry, createdAt: serverTimestamp() });
-        setFavorites((prev) => [entry, ...prev]);
-        if (game.visibility === 'public') {
-          await updateDoc(doc(db, 'games', game.id), { favoritesCount: increment(1) });
-        }
-        notify('Sevimlilarga saqlandi!');
-      }
+      const r = await apiRequest<{ favorited: boolean; favorites: FavoriteGame[] }>(
+        `/api/games/${game.id}/favorite`,
+        { method: 'POST' }
+      );
+      setFavorites(r.favorites);
+      notify(r.favorited ? 'Sevimlilarga saqlandi!' : 'Sevimlilardan olib tashlandi');
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `users/${profile.uid}/favorites/${game.id}`);
+      notify(err instanceof Error ? err.message : 'Xatolik');
     }
   };
 
@@ -583,307 +381,142 @@ function AppInner() {
     rewardCoins: number;
     code: string;
   }) => {
-    if (!profile || !account) return;
-    const isEdit = Boolean(draft.editingId);
-    const gid = draft.editingId || makeSafeId('game');
-    const path = `games/${gid}`;
-    const cleanPrice = Math.max(0, Math.min(5000, Math.floor(draft.price || 0)));
-    const cleanScore = Math.max(0, Math.min(100, Math.floor(draft.qualityScore || 0)));
-    const safeCoverDataUrl =
-      draft.coverDataUrl && draft.coverDataUrl.length <= 140000 ? draft.coverDataUrl : '';
-    const safeExternalUrl =
-      draft.sourceMode === 'link' && draft.externalUrl ? draft.externalUrl.slice(0, 500) : '';
-
+    if (!profile || !account) {
+      handleOpenAuth();
+      return;
+    }
     try {
-      if (isEdit) {
-        const existing = myGames.find((g) => g.id === gid);
-        const nextVer = (existing?.version || 1) + 1;
-        await updateDoc(doc(db, 'games', gid), {
-          title: draft.title,
-          description: draft.description,
-          genre: draft.genre,
-          itemType: draft.itemType,
-          sourceMode: draft.sourceMode,
-          externalUrl: safeExternalUrl,
-          coverKey: draft.coverKey,
-          coverDataUrl: safeCoverDataUrl,
-          accentColor: draft.accentColor,
-          controlsHint: draft.controlsHint,
-          visibility: draft.visibility,
-          mobileReady: draft.mobileReady,
-          price: cleanPrice,
-          qualityScore: cleanScore,
-          code: draft.code,
-          version: nextVer,
-          updatedAt: serverTimestamp(),
+      if (draft.editingId) {
+        const res = await apiRequest<{ game: GameRecord }>(`/api/games/${draft.editingId}`, {
+          method: 'PATCH',
+          body: draft,
         });
-        notify(`"${draft.title}" yangilandi (v${nextVer})!`);
+        setMyGames((prev) => prev.map((g) => (g.id === res.game.id ? res.game : g)));
+        notify(`"${res.game.title}" yangilandi (v${res.game.version})!`);
       } else {
-        const gamePayload: Record<string, unknown> = {
-          id: gid,
-          title: draft.title,
-          description: draft.description,
-          genre: draft.genre,
-          itemType: draft.itemType,
-          sourceMode: draft.sourceMode,
-          externalUrl: safeExternalUrl,
-          coverKey: draft.coverKey,
-          accentColor: draft.accentColor,
-          code: draft.code,
-          controlsHint: draft.controlsHint,
-          authorId: profile.uid,
-          authorName: profile.displayName.slice(0, 40),
-          authorHandle: profile.username.slice(0, 24),
-          visibility: draft.visibility,
-          mobileReady: draft.mobileReady,
-          price: cleanPrice,
-          qualityScore: cleanScore,
-          playsCount: 0,
-          likesCount: 0,
-          favoritesCount: 0,
-          downloadsCount: 0,
-          version: 1,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        };
-        if (safeCoverDataUrl) {
-          gamePayload.coverDataUrl = safeCoverDataUrl;
-        }
-        await setDoc(doc(db, 'games', gid), gamePayload);
-
-        const reward = Math.min(500, Math.max(20, Math.floor(draft.rewardCoins || 20)));
-        const xpGain = Math.max(40, cleanScore);
-        const nextCoins = account.forgeCoins + reward;
-        const nextXp = profile.xp + xpGain;
-        const nextLevel = Math.floor(nextXp / 200) + 1;
-        const txId = makeSafeId('tx');
-        const txDesc = `Chop etildi (${cleanScore}/100): ${draft.title}`.slice(0, 120);
-        await Promise.all([
-          updateDoc(doc(db, 'privateAccounts', profile.uid), {
-            forgeCoins: nextCoins,
-            updatedAt: serverTimestamp(),
-          }),
-          updateDoc(doc(db, 'publicProfiles', profile.uid), {
-            gamesCount: increment(1),
-            xp: nextXp,
-            level: nextLevel,
-            updatedAt: serverTimestamp(),
-          }),
-          setDoc(doc(db, 'users', profile.uid, 'transactions', txId), {
-            amount: reward,
-            type: 'publish',
-            description: txDesc,
-            createdAt: serverTimestamp(),
-          }),
-        ]);
-        await grantBadge('creator');
-        setAccount((a) => (a ? { ...a, forgeCoins: nextCoins } : a));
-        setProfile((p) =>
-          p ? { ...p, gamesCount: p.gamesCount + 1, xp: nextXp, level: nextLevel } : p
-        );
-        setTransactions((prev) => [
-          {
-            id: txId,
-            amount: reward,
-            type: 'publish',
-            description: txDesc,
-          },
-          ...prev,
-        ]);
+        const res = await apiRequest<{
+          game: GameRecord;
+          reward: number;
+          account: PrivateAccount;
+          profile: PublicProfile;
+          transaction: CoinTransaction;
+        }>('/api/games', {
+          method: 'POST',
+          body: draft,
+        });
+        setMyGames((prev) => [res.game, ...prev]);
+        setAccount(res.account);
+        setProfile(res.profile);
+        setTransactions((prev) => [res.transaction, ...prev]);
         notify(
-          draft.visibility === 'public'
-            ? `"${draft.title}" chop etildi — butun dunyoga darhol ko‘rinadi! (+${reward} FC)`
-            : `"${draft.title}" shaxsiy sifatida saqlandi! (+${reward} FC)`
+          res.game.visibility === 'public'
+            ? `"${res.game.title}" chop etildi — butun dunyoga darhol ko‘rinadi! (+${res.reward} FC)`
+            : `"${res.game.title}" shaxsiy sifatida saqlandi! (+${res.reward} FC)`
         );
       }
-
-      if (user) {
-        const mySnap = await getDocs(
-          query(collection(db, 'games'), where('authorId', '==', user.uid), limit(50))
-        );
-        setMyGames(
-          mySnap.docs
-            .map((d) => ({ id: d.id, ...(d.data() as Omit<GameRecord, 'id'>) }))
-            .sort((a, b) => getTimestampMs(b.createdAt) - getTimestampMs(a.createdAt))
-        );
-      }
+      await fetchPublicGames();
       setStudioInitialGame(null);
       setView('discover');
     } catch (err) {
-      handleFirestoreError(err, isEdit ? OperationType.UPDATE : OperationType.CREATE, path);
+      notify(err instanceof Error ? err.message : 'Chop etishda xatolik');
     }
   };
 
   const handleSaveProfile = async (patch: Partial<PublicProfile>) => {
     if (!profile) return;
     try {
-      await updateDoc(doc(db, 'publicProfiles', profile.uid), {
-        ...patch,
-        updatedAt: serverTimestamp(),
+      const res = await apiRequest<{ profile: PublicProfile }>('/api/me/profile', {
+        method: 'PATCH',
+        body: patch,
       });
-      setProfile((p) => (p ? { ...p, ...patch } : p));
+      setProfile(res.profile);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `publicProfiles/${profile.uid}`);
+      notify(err instanceof Error ? err.message : 'Profilni saqlashda xatolik');
     }
   };
 
   const handleSaveAccount = async (patch: Partial<PrivateAccount>) => {
     if (!account) return;
     try {
-      await updateDoc(doc(db, 'privateAccounts', account.uid), {
-        ...patch,
-        updatedAt: serverTimestamp(),
+      const res = await apiRequest<{ account: PrivateAccount }>('/api/me/account', {
+        method: 'PATCH',
+        body: patch,
       });
-      setAccount((a) => (a ? { ...a, ...patch } : a));
+      setAccount(res.account);
       notify('Sozlamalar saqlandi');
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `privateAccounts/${account.uid}`);
+      notify(err instanceof Error ? err.message : 'Sozlamalarni saqlashda xatolik');
     }
   };
 
   const handleClaimDaily = async () => {
-    if (!account || !profile || !canClaimDaily) return;
-    const nextCoins = account.forgeCoins + 100;
-    const today = todayKey();
-    const txId = makeSafeId('tx');
+    if (!account || !canClaimDaily) return;
     try {
-      await Promise.all([
-        updateDoc(doc(db, 'privateAccounts', account.uid), {
-          forgeCoins: nextCoins,
-          lastDailyClaim: today,
-          updatedAt: serverTimestamp(),
-        }),
-        setDoc(doc(db, 'users', account.uid, 'transactions', txId), {
-          amount: 100,
-          type: 'daily',
-          description: 'Kunlik kirish bonusi',
-          createdAt: serverTimestamp(),
-        }),
-      ]);
-      await grantBadge('daily_hero');
-      setAccount({ ...account, forgeCoins: nextCoins, lastDailyClaim: today });
-      setTransactions((prev) => [
-        { id: txId, amount: 100, type: 'daily', description: 'Kunlik kirish bonusi' },
-        ...prev,
-      ]);
+      const res = await apiRequest<{
+        account: PrivateAccount;
+        profile: PublicProfile;
+        transaction: CoinTransaction;
+      }>('/api/me/daily', { method: 'POST' });
+      setAccount(res.account);
+      setProfile(res.profile);
+      setTransactions((prev) => [res.transaction, ...prev]);
       notify('Kunlik mukofot: +100 ForgeCoins qo‘shildi!');
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `privateAccounts/${account.uid}`);
+      notify(err instanceof Error ? err.message : 'Xatolik');
     }
   };
 
   const handleBuyItem = async (item: ShopCatalogItem) => {
-    if (!account || !profile) return;
-    if (account.forgeCoins < item.price) {
-      notify('ForgeCoins yetarli emas! O‘yin chop eting yoki kunlik bonus oling.');
+    if (!account || !profile) {
+      handleOpenAuth();
       return;
     }
-    const nextCoins = account.forgeCoins - item.price;
-    const txId = makeSafeId('tx');
     try {
-      await Promise.all([
-        updateDoc(doc(db, 'privateAccounts', account.uid), {
-          forgeCoins: nextCoins,
-          updatedAt: serverTimestamp(),
-        }),
-        setDoc(doc(db, 'users', account.uid, 'inventory', item.id), {
+      const res = await apiRequest<{
+        account: PrivateAccount;
+        profile: PublicProfile;
+        item: InventoryItem;
+        transaction: CoinTransaction;
+      }>('/api/me/shop/buy', {
+        method: 'POST',
+        body: {
           itemId: item.id,
           name: item.name,
           category: item.category,
           price: item.price,
-          purchasedAt: serverTimestamp(),
-        }),
-        setDoc(doc(db, 'users', account.uid, 'transactions', txId), {
-          amount: -item.price,
-          type: 'shop',
-          description: `Xarid: ${item.name}`,
-          createdAt: serverTimestamp(),
-        }),
-      ]);
-      await grantBadge('collector');
-      setAccount({ ...account, forgeCoins: nextCoins });
-      setInventory((prev) => [
-        { itemId: item.id, name: item.name, category: item.category, price: item.price },
-        ...prev,
-      ]);
-      setTransactions((prev) => [
-        { id: txId, amount: -item.price, type: 'shop', description: `Xarid: ${item.name}` },
-        ...prev,
-      ]);
+        },
+      });
+      setAccount(res.account);
+      setProfile(res.profile);
+      setInventory((prev) => [res.item, ...prev]);
+      setTransactions((prev) => [res.transaction, ...prev]);
       notify(`"${item.name}" inventaringizga qo‘shildi!`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `users/${account.uid}/inventory/${item.id}`);
+      notify(err instanceof Error ? err.message : 'Xarid xatoligi');
     }
   };
 
   const handleBuyGame = async (game: GameRecord) => {
     if (!account || !profile) {
-      handleSignIn();
+      handleOpenAuth();
       return;
     }
-    const price = Math.max(0, Math.min(5000, Math.floor(game.price ?? 0)));
-    if (price === 0 || game.authorId === profile.uid || purchasedIds.has(game.id)) {
-      return;
-    }
-    if (account.forgeCoins < price) {
-      notify('ForgeCoins yetarli emas! Ko‘proq va sifatliroq o‘yinlar yarating.');
-      return;
-    }
-    const nextCoins = account.forgeCoins - price;
-    const txId = makeSafeId('tx');
-    const txDesc = `Xarid: ${game.title}`.slice(0, 120);
+    const price = game.price ?? 0;
+    if (price === 0 || game.authorId === profile.uid || purchasedIds.has(game.id)) return;
     try {
-      await Promise.all([
-        updateDoc(doc(db, 'privateAccounts', account.uid), {
-          forgeCoins: nextCoins,
-          updatedAt: serverTimestamp(),
-        }),
-        setDoc(doc(db, 'users', account.uid, 'purchasedGames', game.id), {
-          gameId: game.id,
-          title: game.title.slice(0, 64),
-          price,
-          authorName: game.authorName.slice(0, 40),
-          purchasedAt: serverTimestamp(),
-        }),
-        setDoc(doc(db, 'users', account.uid, 'transactions', txId), {
-          amount: -price,
-          type: 'shop',
-          description: txDesc,
-          createdAt: serverTimestamp(),
-        }),
-      ]);
-      await grantBadge('buyer');
-      // Notify game creator about the purchase
-      if (game.authorId && game.authorId !== profile.uid) {
-        try {
-          await setDoc(doc(db, 'users', game.authorId, 'notifications', makeSafeId('nt')), {
-            title: `${game.title.slice(0, 48)}: sotib olindi!`.slice(0, 80),
-            body: `${profile.displayName} (@${profile.username}) ${price} FC ga sotib oldi.`.slice(0, 200),
-            category: 'reward',
-            read: false,
-            createdAt: serverTimestamp(),
-          });
-        } catch (nErr) {
-          console.error('Owner purchase notification error:', nErr);
-        }
-      }
-      setAccount({ ...account, forgeCoins: nextCoins });
-      setPurchasedGames((prev) => [
-        {
-          gameId: game.id,
-          title: game.title.slice(0, 64),
-          price,
-          authorName: game.authorName.slice(0, 40),
-        },
-        ...prev,
-      ]);
-      setTransactions((prev) => [
-        { id: txId, amount: -price, type: 'shop', description: txDesc },
-        ...prev,
-      ]);
+      const res = await apiRequest<{
+        account: PrivateAccount;
+        profile: PublicProfile;
+        purchase: PurchasedGame;
+        transaction: CoinTransaction;
+      }>(`/api/games/${game.id}/buy`, { method: 'POST' });
+      setAccount(res.account);
+      setProfile(res.profile);
+      setPurchasedGames((prev) => [res.purchase, ...prev]);
+      setTransactions((prev) => [res.transaction, ...prev]);
       notify(`"${game.title}" muvaffaqiyatli sotib olindi! Endi kod va yuklash ochiq.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `users/${account.uid}/purchasedGames/${game.id}`);
+      notify(err instanceof Error ? err.message : 'Xarid xatoligi');
     }
   };
 
@@ -905,79 +538,63 @@ function AppInner() {
   const handleToggleGameVisibility = async (game: GameRecord) => {
     const nextVis = game.visibility === 'public' ? 'private' : 'public';
     try {
-      await updateDoc(doc(db, 'games', game.id), {
-        visibility: nextVis,
-        updatedAt: serverTimestamp(),
+      const res = await apiRequest<{ game: GameRecord }>(`/api/games/${game.id}`, {
+        method: 'PATCH',
+        body: { visibility: nextVis, bumpVersion: false },
       });
-      setMyGames((prev) =>
-        prev.map((g) => (g.id === game.id ? { ...g, visibility: nextVis } : g))
-      );
+      setMyGames((prev) => prev.map((g) => (g.id === game.id ? res.game : g)));
+      await fetchPublicGames();
       notify(nextVis === 'public' ? 'Ommaviy qilindi — hamma ko‘radi!' : 'Yashirildi (faqat siz)');
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `games/${game.id}`);
+      notify(err instanceof Error ? err.message : 'Xatolik');
     }
   };
 
   const handleDeleteGame = async (game: GameRecord) => {
     try {
-      await deleteDoc(doc(db, 'games', game.id));
+      const res = await apiRequest<{ ok: boolean; profile: PublicProfile }>(
+        `/api/games/${game.id}`,
+        { method: 'DELETE' }
+      );
       setMyGames((prev) => prev.filter((g) => g.id !== game.id));
       setGames((prev) => prev.filter((g) => g.id !== game.id));
-      if (playingGame?.id === game.id) {
-        setPlayingGame(null);
-      }
+      if (res.profile) setProfile(res.profile);
+      if (playingGame?.id === game.id) setPlayingGame(null);
       if (studioInitialGame?.id === game.id) {
         setStudioInitialGame(null);
         if (view === 'studio') setView('profile');
       }
-      if (profile && game.authorId === profile.uid && profile.gamesCount > 0) {
-        const nextCount = Math.max(0, profile.gamesCount - 1);
-        updateDoc(doc(db, 'publicProfiles', profile.uid), {
-          gamesCount: nextCount,
-          updatedAt: serverTimestamp(),
-        }).catch(() => {});
-        setProfile((p) => (p ? { ...p, gamesCount: nextCount } : p));
-      }
       notify(`"${game.title}" o‘chirildi`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `games/${game.id}`);
+      notify(err instanceof Error ? err.message : 'O‘chirishda xatolik');
     }
   };
 
   const handleMarkNotificationRead = async (id: string) => {
-    if (!profile) return;
     try {
-      await updateDoc(doc(db, 'users', profile.uid, 'notifications', id), { read: true });
+      await apiRequest(`/api/me/notifications/${id}/read`, { method: 'POST' });
       setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${profile.uid}/notifications/${id}`);
-    }
-  };
-
-  const handleDeleteNotification = async (id: string) => {
-    if (!profile) return;
-    try {
-      await deleteDoc(doc(db, 'users', profile.uid, 'notifications', id));
-      setNotifications((prev) => prev.filter((n) => n.id !== id));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `users/${profile.uid}/notifications/${id}`);
+    } catch {
+      // ignore
     }
   };
 
   const handleMarkAllNotificationsRead = async () => {
-    if (!profile) return;
-    const unread = notifications.filter((n) => !n.read);
-    if (unread.length === 0) return;
     try {
-      const batch = writeBatch(db);
-      unread.forEach((n) => {
-        batch.update(doc(db, 'users', profile.uid, 'notifications', n.id), { read: true });
-      });
-      await batch.commit();
+      await apiRequest('/api/me/notifications/read-all', { method: 'POST' });
       setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
       notify('Barcha xabarlar o‘qildi deb belgilandi');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${profile.uid}/notifications`);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDeleteNotification = async (id: string) => {
+    try {
+      await apiRequest(`/api/me/notifications/${id}`, { method: 'DELETE' });
+      setNotifications((prev) => prev.filter((n) => n.id !== id));
+    } catch {
+      // ignore
     }
   };
 
@@ -1032,7 +649,7 @@ function AppInner() {
             >
               <ExternalLink className="w-4 h-4" />
             </a>
-            {authReady && profile && account ? (
+            {profile && account ? (
               <>
                 <button
                   onClick={() => {
@@ -1059,11 +676,10 @@ function AppInner() {
               </>
             ) : (
               <button
-                onClick={handleSignIn}
-                disabled={signingIn}
-                className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                onClick={handleOpenAuth}
+                className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
               >
-                {signingIn ? '...' : t.nav.signIn}
+                {t.nav.signIn}
               </button>
             )}
           </div>
@@ -1097,7 +713,7 @@ function AppInner() {
             lang={lang}
             onPublish={handlePublishGame}
             onDeleteGame={handleDeleteGame}
-            onRequireAuth={handleSignIn}
+            onRequireAuth={handleOpenAuth}
             onNotify={notify}
           />
         )}
@@ -1110,7 +726,7 @@ function AppInner() {
             lang={lang}
             onBuyItem={handleBuyItem}
             onEquipItem={handleEquipItem}
-            onRequireAuth={handleSignIn}
+            onRequireAuth={handleOpenAuth}
           />
         )}
 
@@ -1118,7 +734,7 @@ function AppInner() {
           <SocialView
             profile={profile}
             lang={lang}
-            onRequireAuth={handleSignIn}
+            onRequireAuth={handleOpenAuth}
             onNotify={notify}
           />
         )}
@@ -1158,7 +774,7 @@ function AppInner() {
             onDeleteNotification={handleDeleteNotification}
             initialTab={profileInitialTab}
             onConsumeInitialTab={() => setProfileInitialTab(null)}
-            onSignIn={handleSignIn}
+            onSignIn={handleOpenAuth}
             onSignOut={handleSignOut}
             onOpenShop={() => setView('shop')}
             onNotify={notify}
@@ -1233,101 +849,21 @@ function AppInner() {
             setStudioInitialGame(g);
             setView('studio');
           }}
-          onRequireAuth={handleSignIn}
+          onRequireAuth={handleOpenAuth}
           onNotify={notify}
         />
       )}
 
-      {authError && (
-        <div className="fixed inset-0 z-[70] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl p-6 space-y-4">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-2.5 text-amber-600 dark:text-amber-400">
-                <AlertTriangle className="w-5 h-5 shrink-0" />
-                <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">
-                  {authError.title}
-                </h3>
-              </div>
-              <button
-                onClick={() => setAuthError(null)}
-                aria-label="Yopish"
-                className="text-slate-400 hover:text-slate-700 dark:hover:text-white"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-              {authError.message}
-            </p>
-
-            {authError.isUnauthorizedDomain && authError.hostname && (
-              <div className="rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-3 space-y-2">
-                <div className="text-[11px] font-semibold text-slate-500">
-                  Firebase Authorized domains’ga qo‘shiladigan domen:
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <code className="text-xs font-mono text-slate-900 dark:text-white break-all">
-                    {authError.hostname}
-                  </code>
-                  <button
-                    onClick={() => {
-                      navigator.clipboard?.writeText(authError.hostname).catch(() => {});
-                      notify('Domen nusxalandi!');
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-600 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-700 shrink-0"
-                  >
-                    <Copy className="w-3.5 h-3.5" />
-                    Nusxalash
-                  </button>
-                </div>
-                <a
-                  href={authError.consoleAuthUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  Firebase Console sozlamalarini ochish
-                </a>
-              </div>
-            )}
-
-            <div className="text-[11px] font-mono text-slate-400">
-              Xatolik kodi: {authError.code}
-            </div>
-
-            <div className="flex flex-col sm:flex-row gap-2 pt-1">
-              <button
-                onClick={handleSignIn}
-                disabled={signingIn}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold disabled:opacity-60"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                Qayta urinish
-              </button>
-              {authError.canTryRedirect && !isRunningInIframe() && (
-                <button
-                  onClick={handleRedirectSignIn}
-                  disabled={signingIn}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold disabled:opacity-60"
-                >
-                  Redirect orqali kirish
-                </button>
-              )}
-              <a
-                href={appHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                Yangi oynada ochish
-              </a>
-            </div>
-          </div>
-        </div>
-      )}
+      <AuthModal
+        open={authModalOpen}
+        busy={signingIn}
+        error={authError}
+        onClose={() => setAuthModalOpen(false)}
+        onClearError={() => setAuthError(null)}
+        onQuickSignIn={handleQuickSignIn}
+        onRegister={handleRegister}
+        onLogin={handleLogin}
+      />
 
       {toast && (
         <div className="fixed bottom-16 md:bottom-6 right-4 z-50 px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-semibold shadow-lg">

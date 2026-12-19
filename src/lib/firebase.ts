@@ -1,5 +1,11 @@
 import { initializeApp } from 'firebase/app';
-import { GoogleAuthProvider, getAuth } from 'firebase/auth';
+import {
+  GoogleAuthProvider,
+  browserLocalPersistence,
+  browserSessionPersistence,
+  getAuth,
+  setPersistence,
+} from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -8,6 +14,133 @@ export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+export const firebaseProjectId = firebaseConfig.projectId;
+
+// Best-effort persistence setup (falls back cleanly inside restricted iframes)
+void setPersistence(auth, browserLocalPersistence).catch(() =>
+  setPersistence(auth, browserSessionPersistence).catch(() => {
+    // keep Firebase default in-memory persistence if browser blocks storage
+  })
+);
+
+export interface AuthErrorDetails {
+  code: string;
+  title: string;
+  message: string;
+  hostname: string;
+  isUnauthorizedDomain: boolean;
+  canTryRedirect: boolean;
+  consoleAuthUrl: string;
+}
+
+export function isRunningInIframe(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+export function getAuthErrorDetails(err: unknown): AuthErrorDetails {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err && typeof (err as { code: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : 'unknown';
+  const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+  const consoleAuthUrl = `https://console.firebase.google.com/project/${firebaseProjectId}/authentication/settings`;
+
+  switch (code) {
+    case 'auth/unauthorized-domain':
+      return {
+        code,
+        title: 'Ushbu domen Firebase’da ruxsat etilmagan',
+        message: `"${hostname}" domeni Firebase Authentication ruxsat etilgan domenlar ro‘yxatiga qo‘shilmagan. Uni quyidagi havola orqali Authorized domains bo‘limiga qo‘shing.`,
+        hostname,
+        isUnauthorizedDomain: true,
+        canTryRedirect: false,
+        consoleAuthUrl,
+      };
+    case 'auth/popup-blocked':
+      return {
+        code,
+        title: 'Brauzer kirish oynasini blokladi',
+        message:
+          'Brauzeringiz yoki kengaytma Google kirish oynasini (popup) blokladi. "Yangi oynada ochish" yoki "Redirect orqali kirish" tugmasini bosing.',
+        hostname,
+        isUnauthorizedDomain: false,
+        canTryRedirect: true,
+        consoleAuthUrl,
+      };
+    case 'auth/popup-closed-by-user':
+      return {
+        code,
+        title: 'Kirish oynasi yopilib qoldi',
+        message:
+          'Google oynasi kirish yakunlanishidan oldin yopildi (yoki brauzer/kengaytma aloqani uzdi). Qayta urinib ko‘ring yoki saytni yangi oynada ochib kiring.',
+        hostname,
+        isUnauthorizedDomain: false,
+        canTryRedirect: true,
+        consoleAuthUrl,
+      };
+    case 'auth/cancelled-popup-request':
+      return {
+        code,
+        title: 'Kirish so‘rovi bekor qilindi',
+        message:
+          'Bir vaqtning o‘zida ikkita kirish oynasi ochildi. Barcha eski oynalarni yoping va "Qayta urinish" tugmasini bir marta bosing.',
+        hostname,
+        isUnauthorizedDomain: false,
+        canTryRedirect: true,
+        consoleAuthUrl,
+      };
+    case 'auth/operation-not-allowed':
+      return {
+        code,
+        title: 'Google orqali kirish o‘chirilgan',
+        message:
+          'Firebase Console → Authentication → Sign-in method bo‘limida Google provayderini yoqing.',
+        hostname,
+        isUnauthorizedDomain: false,
+        canTryRedirect: false,
+        consoleAuthUrl,
+      };
+    case 'auth/web-storage-unsupported':
+      return {
+        code,
+        title: 'Brauzer xotirasi bloklangan',
+        message:
+          'Uchinchi tomon cookie yoki localStorage cheklangan. Saytni yangi oynada ochib kirishni sinab ko‘ring.',
+        hostname,
+        isUnauthorizedDomain: false,
+        canTryRedirect: false,
+        consoleAuthUrl,
+      };
+    case 'auth/network-request-failed':
+      return {
+        code,
+        title: 'Tarmoq xatoligi',
+        message:
+          'Internet aloqasi yoki adblocker Google serveriga ulanishga to‘sqinlik qilmoqda. Qayta urinib ko‘ring.',
+        hostname,
+        isUnauthorizedDomain: false,
+        canTryRedirect: true,
+        consoleAuthUrl,
+      };
+    default:
+      return {
+        code,
+        title: 'Kirishda xatolik yuz berdi',
+        message:
+          err instanceof Error && err.message
+            ? `${err.message} (${code})`
+            : `Noma’lum xatolik (${code}). Saytni yangi oynada ochib qayta urinib ko‘ring.`,
+        hostname,
+        isUnauthorizedDomain: false,
+        canTryRedirect: true,
+        consoleAuthUrl,
+      };
+  }
+}
 
 export enum OperationType {
   CREATE = 'create',

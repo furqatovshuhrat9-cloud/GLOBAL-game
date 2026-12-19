@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
-import { Bell, ExternalLink } from 'lucide-react';
+import {
+  getRedirectResult,
+  onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type User,
+} from 'firebase/auth';
+import { AlertTriangle, Bell, Copy, ExternalLink, RefreshCw, X } from 'lucide-react';
 import {
   collection,
   deleteDoc,
@@ -20,11 +27,14 @@ import {
 import {
   auth,
   db,
+  getAuthErrorDetails,
   googleProvider,
   handleFirestoreError,
+  isRunningInIframe,
   makeSafeId,
   OperationType,
   testConnection,
+  type AuthErrorDetails,
 } from './lib/firebase';
 import { downloadGameToDevice } from './lib/downloadGame';
 import { TRANSLATIONS } from './lib/i18n';
@@ -100,6 +110,8 @@ function AppInner() {
   const [playingGame, setPlayingGame] = useState<GameRecord | null>(null);
   const [studioInitialGame, setStudioInitialGame] = useState<GameRecord | null>(null);
   const [profileInitialTab, setProfileInitialTab] = useState<'inbox' | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<AuthErrorDetails | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const seenNotifsRef = useRef<Set<string>>(new Set());
   const notifsReadyRef = useRef(false);
@@ -338,13 +350,59 @@ function AppInner() {
   );
   const canClaimDaily = Boolean(account && account.lastDailyClaim !== todayKey());
 
+  useEffect(() => {
+    void getRedirectResult(auth)
+      .then((res) => {
+        if (res?.user) {
+          notify('Akkountga muvaffaqiyatli kirdingiz!');
+        }
+      })
+      .catch((err) => {
+        console.error('Redirect auth error:', err);
+        setAuthError(getAuthErrorDetails(err));
+      });
+  }, [notify]);
+
+  const handleRedirectSignIn = async () => {
+    setAuthError(null);
+    setSigningIn(true);
+    try {
+      await signInWithRedirect(auth, googleProvider);
+    } catch (err) {
+      console.error('Redirect start error:', err);
+      const details = getAuthErrorDetails(err);
+      setAuthError(details);
+      notify(details.title);
+      setSigningIn(false);
+    }
+  };
+
   const handleSignIn = async () => {
+    if (signingIn) return;
+    setAuthError(null);
+    setSigningIn(true);
     try {
       await signInWithPopup(auth, googleProvider);
       notify('Akkountga muvaffaqiyatli kirdingiz!');
     } catch (err) {
       console.error('Auth error:', err);
-      notify('Kirish bekor qilindi yoki brauzer oynani blokladi.');
+      const details = getAuthErrorDetails(err);
+      if (details.code === 'auth/popup-blocked' && !isRunningInIframe()) {
+        try {
+          await signInWithRedirect(auth, googleProvider);
+          return;
+        } catch (redirectErr) {
+          console.error('Fallback redirect error:', redirectErr);
+          const rd = getAuthErrorDetails(redirectErr);
+          setAuthError(rd);
+          notify(rd.title);
+          return;
+        }
+      }
+      setAuthError(details);
+      notify(details.title);
+    } finally {
+      setSigningIn(false);
     }
   };
 
@@ -1002,9 +1060,10 @@ function AppInner() {
             ) : (
               <button
                 onClick={handleSignIn}
-                className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                disabled={signingIn}
+                className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
               >
-                {t.nav.signIn}
+                {signingIn ? '...' : t.nav.signIn}
               </button>
             )}
           </div>
@@ -1177,6 +1236,97 @@ function AppInner() {
           onRequireAuth={handleSignIn}
           onNotify={notify}
         />
+      )}
+
+      {authError && (
+        <div className="fixed inset-0 z-[70] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-amber-600 dark:text-amber-400">
+                <AlertTriangle className="w-5 h-5 shrink-0" />
+                <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">
+                  {authError.title}
+                </h3>
+              </div>
+              <button
+                onClick={() => setAuthError(null)}
+                aria-label="Yopish"
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+              {authError.message}
+            </p>
+
+            {authError.isUnauthorizedDomain && authError.hostname && (
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-3 space-y-2">
+                <div className="text-[11px] font-semibold text-slate-500">
+                  Firebase Authorized domains’ga qo‘shiladigan domen:
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <code className="text-xs font-mono text-slate-900 dark:text-white break-all">
+                    {authError.hostname}
+                  </code>
+                  <button
+                    onClick={() => {
+                      navigator.clipboard?.writeText(authError.hostname).catch(() => {});
+                      notify('Domen nusxalandi!');
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-600 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-700 shrink-0"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    Nusxalash
+                  </button>
+                </div>
+                <a
+                  href={authError.consoleAuthUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  Firebase Console sozlamalarini ochish
+                </a>
+              </div>
+            )}
+
+            <div className="text-[11px] font-mono text-slate-400">
+              Xatolik kodi: {authError.code}
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2 pt-1">
+              <button
+                onClick={handleSignIn}
+                disabled={signingIn}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold disabled:opacity-60"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Qayta urinish
+              </button>
+              {authError.canTryRedirect && !isRunningInIframe() && (
+                <button
+                  onClick={handleRedirectSignIn}
+                  disabled={signingIn}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold disabled:opacity-60"
+                >
+                  Redirect orqali kirish
+                </button>
+              )}
+              <a
+                href={appHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                Yangi oynada ochish
+              </a>
+            </div>
+          </div>
+        </div>
       )}
 
       {toast && (

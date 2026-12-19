@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Check, Coins, Download, ExternalLink, Globe, ImageDown, Play, Plus, Search } from 'lucide-react';
+import { Check, Coins, Download, ExternalLink, Globe, Heart, ImageDown, Play, Plus, Search } from 'lucide-react';
 import { GENRE_META, HERO_BANNER_IMAGE } from '../data/catalog';
 import { downloadGameCover } from '../lib/downloadCover';
 import { GENRE_LABELS, TRANSLATIONS } from '../lib/i18n';
@@ -39,6 +39,7 @@ export function DiscoverView({
   const [search, setSearch] = useState('');
   const [genre, setGenre] = useState<'all' | GameGenre>('all');
   const [typeFilter, setTypeFilter] = useState<'all' | ContentType>('all');
+  const [priceFilter, setPriceFilter] = useState<'all' | 'free' | 'paid'>('all');
   const [sortBy, setSortBy] = useState<'popular' | 'newest' | 'downloads' | 'favorites'>('popular');
   const [heroError, setHeroError] = useState(false);
   const [buyingId, setBuyingId] = useState<string | null>(null);
@@ -59,7 +60,10 @@ export function DiscoverView({
     const q = search.trim().toLowerCase();
     let list = games.filter((g) => {
       const gType: ContentType = g.itemType || (g.genre === 'website' ? 'website' : 'game');
+      const gPrice = g.price ?? 0;
       if (typeFilter !== 'all' && gType !== typeFilter) return false;
+      if (priceFilter === 'free' && gPrice > 0) return false;
+      if (priceFilter === 'paid' && gPrice === 0) return false;
       if (genre !== 'all' && g.genre !== genre) return false;
       if (!q) return true;
       return (
@@ -93,7 +97,7 @@ export function DiscoverView({
       return getMs(b.createdAt) - getMs(a.createdAt) || b.version - a.version;
     });
     return list;
-  }, [games, search, genre, typeFilter, sortBy, favoriteIds]);
+  }, [games, search, genre, typeFilter, priceFilter, sortBy, favoriteIds]);
 
   return (
     <div className="space-y-8">
@@ -206,25 +210,47 @@ export function DiscoverView({
           </div>
         </div>
 
-        {/* Content type filter (All / Games / Websites) */}
-        <div className="flex flex-wrap items-center gap-2">
-          {[
-            { id: 'all' as const, label: t.catalog.all },
-            { id: 'game' as const, label: t.catalog.gamesOnly },
-            { id: 'website' as const, label: t.catalog.websitesOnly },
-          ].map((tf) => (
-            <button
-              key={tf.id}
-              onClick={() => setTypeFilter(tf.id)}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                typeFilter === tf.id
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800'
-              }`}
-            >
-              {tf.label}
-            </button>
-          ))}
+        {/* Content type & price filter (All / Games / Websites + Free / Paid) */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {[
+              { id: 'all' as const, label: t.catalog.all },
+              { id: 'game' as const, label: t.catalog.gamesOnly },
+              { id: 'website' as const, label: t.catalog.websitesOnly },
+            ].map((tf) => (
+              <button
+                key={tf.id}
+                onClick={() => setTypeFilter(tf.id)}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                  typeFilter === tf.id
+                    ? 'bg-blue-600 text-white'
+                    : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800'
+                }`}
+              >
+                {tf.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-semibold">
+            {[
+              { id: 'all' as const, label: t.catalog.all },
+              { id: 'free' as const, label: t.catalog.free },
+              { id: 'paid' as const, label: 'Pullik' },
+            ].map((pf) => (
+              <button
+                key={pf.id}
+                onClick={() => setPriceFilter(pf.id)}
+                className={`px-2.5 py-1 rounded-md transition-colors ${
+                  priceFilter === pf.id
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {pf.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         {/* Genre segmented filter bar */}
@@ -333,6 +359,20 @@ export function DiscoverView({
                     <p className="text-sm text-slate-600 dark:text-slate-400 line-clamp-2 leading-relaxed">
                       {game.description}
                     </p>
+
+                    <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <span className="truncate font-medium">@{game.authorHandle}</span>
+                      <div className="flex items-center gap-3 shrink-0 tabular-nums">
+                        <span className="inline-flex items-center gap-1">
+                          <Play className="w-3 h-3" />
+                          {game.playsCount.toLocaleString('uz-UZ')}
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <Heart className="w-3 h-3" />
+                          {game.likesCount.toLocaleString('uz-UZ')}
+                        </span>
+                      </div>
+                    </div>
 
                     <div className="mt-auto pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
                       {price > 0 && (

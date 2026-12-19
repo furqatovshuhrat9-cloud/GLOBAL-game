@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ExternalLink, LogIn, Mail, UserPlus, X, Zap } from 'lucide-react';
+import { ExternalLink, Eye, EyeOff, LogIn, Mail, UserPlus, X, Zap } from 'lucide-react';
 import { FIREBASE_PROVIDERS_URL } from '../lib/firebase';
 
 type AuthMode = 'register' | 'login' | 'quick';
@@ -35,6 +35,7 @@ export function AuthModal({
   const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [localError, setLocalError] = useState('');
 
   if (!open) return null;
@@ -232,15 +233,25 @@ export function AuthModal({
                 <label className="text-xs font-semibold text-slate-600 dark:text-slate-400">
                   Parol (kamida 6 ta belgi)
                 </label>
-                <input
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  minLength={6}
-                  autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
-                  placeholder="••••••"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600/40"
-                />
+                <div className="relative">
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    minLength={6}
+                    autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+                    placeholder="••••••"
+                    className="w-full px-3.5 py-2.5 pr-10 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600/40"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((v) => !v)}
+                    aria-label={showPassword ? 'Parolni yashirish' : 'Parolni ko‘rsatish'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
             </>
           )}

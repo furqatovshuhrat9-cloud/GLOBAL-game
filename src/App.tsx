@@ -132,6 +132,7 @@ function AppInner() {
   const [toast, setToast] = useState<string | null>(null);
 
   const pendingDisplayNameRef = useRef<string | null>(null);
+  const ensuringUidRef = useRef<string | null>(null);
   const seenNotifIdsRef = useRef<Set<string>>(new Set());
   const initialNotifsLoadedRef = useRef(false);
 
@@ -222,52 +223,80 @@ function AppInner() {
 
   // Ensure Firestore publicProfile & privateAccount docs exist after Firebase sign-in
   const ensureUserDocs = useCallback(async (user: FirebaseUser, preferredName?: string | null) => {
-    const profRef = doc(db, 'publicProfiles', user.uid);
-    const accRef = doc(db, 'privateAccounts', user.uid);
+    if (ensuringUidRef.current === user.uid) return;
+    ensuringUidRef.current = user.uid;
+    try {
+      const profRef = doc(db, 'publicProfiles', user.uid);
+      const accRef = doc(db, 'privateAccounts', user.uid);
 
-    const [profSnap, accSnap] = await Promise.all([getDoc(profRef), getDoc(accRef)]);
-    const rawName = (preferredName || user.displayName || user.email?.split('@')[0] || 'O‘yinchi')
-      .trim()
-      .slice(0, 40);
+      const [profSnap, accSnap] = await Promise.all([getDoc(profRef), getDoc(accRef)]);
+      const rawName = (preferredName || user.displayName || user.email?.split('@')[0] || 'O‘yinchi')
+        .trim()
+        .slice(0, 40);
 
-    if (!profSnap.exists()) {
-      const username = makeSafeUsername(rawName, user.uid);
-      await setDoc(profRef, {
-        uid: user.uid,
-        username,
-        displayName: rawName || 'O‘yinchi',
-        bio: '',
-        statusMessage: '',
-        country: '',
-        avatarConfig: sanitizeAvatar(),
-        level: 1,
-        xp: 0,
-        gamesCount: 0,
-        friendsCount: 0,
-        badges: [],
-        equippedItems: [],
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+      if (!profSnap.exists()) {
+        const username = makeSafeUsername(rawName, user.uid);
+        await setDoc(profRef, {
+          uid: user.uid,
+          username,
+          displayName: rawName || 'O‘yinchi',
+          bio: '',
+          statusMessage: '',
+          country: '',
+          avatarConfig: sanitizeAvatar(),
+          level: 1,
+          xp: 0,
+          gamesCount: 0,
+          friendsCount: 0,
+          badges: [],
+          equippedItems: [],
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
 
-    if (!accSnap.exists()) {
-      await setDoc(accRef, {
-        uid: user.uid,
-        email: (user.email || '').slice(0, 160),
-        forgeCoins: 0,
-        lastDailyClaim: '',
-        privacyProfile: 'public',
-        privacyMessages: 'everyone',
-        privacyInventory: 'public',
-        parentalMode: false,
-        soundEnabled: true,
-        themeMode: theme,
-        preferredLang: lang,
-        updatedAt: serverTimestamp(),
-      });
+      if (!accSnap.exists()) {
+        await setDoc(accRef, {
+          uid: user.uid,
+          email: (user.email || '').slice(0, 160),
+          forgeCoins: 0,
+          lastDailyClaim: '',
+          privacyProfile: 'public',
+          privacyMessages: 'everyone',
+          privacyInventory: 'public',
+          parentalMode: false,
+          soundEnabled: true,
+          themeMode: theme,
+          preferredLang: lang,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } finally {
+      if (ensuringUidRef.current === user.uid) {
+        ensuringUidRef.current = null;
+      }
     }
   }, [lang, theme]);
+
+  const awardBadgeAndXp = useCallback(
+    async (targetUid: string, badgeId: string, xpGain = 0) => {
+      if (!profile || profile.uid !== targetUid) return;
+      const currentBadges = Array.isArray(profile.badges) ? profile.badges : [];
+      const nextBadges = currentBadges.includes(badgeId)
+        ? currentBadges
+        : [...currentBadges, badgeId].slice(0, 40);
+      const nextXp = Math.min(10000000, (profile.xp || 0) + Math.max(0, Math.floor(xpGain)));
+      const nextLevel = Math.min(999, 1 + Math.floor(nextXp / 200));
+      if (nextBadges.length === currentBadges.length && xpGain <= 0) return;
+      await updateDoc(doc(db, 'publicProfiles', targetUid), {
+        badges: nextBadges,
+        xp: nextXp,
+        level: nextLevel,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    },
+    [profile]
+  );
 
   // Firebase Auth state listener
   useEffect(() => {
@@ -593,6 +622,7 @@ function AppInner() {
       updateDoc(doc(db, 'games', game.id), {
         downloadsCount: increment(1),
       }).catch(() => {});
+      void awardBadgeAndXp(fbUser.uid, 'mobile_pro', 10);
     }
   };
 
@@ -752,7 +782,11 @@ function AppInner() {
 
         await updateDoc(doc(db, 'publicProfiles', fbUser.uid), {
           gamesCount: increment(1),
-          xp: increment(50),
+          xp: Math.min(10000000, (profile.xp || 0) + 50),
+          level: Math.min(999, 1 + Math.floor(((profile.xp || 0) + 50) / 200)),
+          badges: profile.badges?.includes('creator')
+            ? profile.badges
+            : [...(profile.badges || []), 'creator'].slice(0, 40),
           updatedAt: serverTimestamp(),
         }).catch(() => {});
 
@@ -847,6 +881,7 @@ function AppInner() {
         description: 'Kunlik mukofot bonusi',
         createdAt: serverTimestamp(),
       }).catch(() => {});
+      void awardBadgeAndXp(fbUser.uid, 'daily_hero', 15);
       notify('Kunlik mukofot: +100 ForgeCoins qo‘shildi!');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Xatolik');
@@ -883,6 +918,7 @@ function AppInner() {
         description: `Do‘kon: ${item.name}`.slice(0, 120),
         createdAt: serverTimestamp(),
       }).catch(() => {});
+      void awardBadgeAndXp(fbUser.uid, 'collector', 20);
       notify(`"${item.name}" inventaringizga qo‘shildi!`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Xarid xatoligi');
@@ -927,6 +963,7 @@ function AppInner() {
         read: false,
         createdAt: serverTimestamp(),
       }).catch(() => {});
+      void awardBadgeAndXp(fbUser.uid, 'buyer', 25);
       notify(`"${game.title}" muvaffaqiyatli sotib olindi! Endi kod va yuklash ochiq.`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Xarid xatoligi');

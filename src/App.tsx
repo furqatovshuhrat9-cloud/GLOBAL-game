@@ -1,6 +1,35 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  increment,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
 import { Bell, ExternalLink } from 'lucide-react';
-import { apiRequest, openRealtimeStream, setSessionToken } from './lib/api';
+import {
+  OperationType,
+  auth,
+  db,
+  firebaseSignOut,
+  handleFirestoreError,
+  mapFirebaseAuthError,
+  registerWithEmail,
+  signInQuickAnonymous,
+  signInWithEmail,
+  signInWithGoogle,
+} from './lib/firebase';
 import { downloadGameToDevice } from './lib/downloadGame';
 import { TRANSLATIONS } from './lib/i18n';
 import type { ShopCatalogItem } from './data/catalog';
@@ -15,6 +44,7 @@ import { OfflineBanner } from './components/PWAInstallButton';
 import { AuthModal } from './components/AuthModal';
 import type {
   AppView,
+  AvatarConfig,
   CoinTransaction,
   ContentType,
   FavoriteGame,
@@ -33,20 +63,51 @@ function todayKey(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-interface WorkspaceResponse {
-  token?: string;
-  profile: PublicProfile;
-  account: PrivateAccount;
-  myGames: GameRecord[];
-  favorites: FavoriteGame[];
-  purchasedGames: PurchasedGame[];
-  inventory: InventoryItem[];
-  transactions: CoinTransaction[];
-  notifications: NotificationItem[];
+function makeSafeUsername(rawName: string, uid: string): string {
+  const base = rawName
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_|_$/g, '')
+    .slice(0, 16);
+  const suffix = uid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 4).toLowerCase() || '01';
+  const combined = base.length >= 3 ? `${base}_${suffix}` : `player_${suffix}`;
+  return combined.slice(0, 24);
+}
+
+function sanitizeAvatar(input?: Partial<AvatarConfig>): AvatarConfig {
+  const allowed: AvatarConfig = {
+    bodyType: input?.bodyType === 'boy' || input?.bodyType === 'girl' ? input.bodyType : 'blocky',
+    skinColor: (input?.skinColor || '#F1C27D').slice(0, 16),
+    hairColor: (input?.hairColor || '#2C1B18').slice(0, 16),
+    hairStyle: (input?.hairStyle || 'short').slice(0, 32),
+    shirtColor: (input?.shirtColor || '#2563EB').slice(0, 16),
+    pantsColor: (input?.pantsColor || '#1E293B').slice(0, 16),
+    shoesColor: (input?.shoesColor || '#0F172A').slice(0, 16),
+    hat: (input?.hat || 'none').slice(0, 40),
+    accessory: (input?.accessory || 'none').slice(0, 40),
+    aura: (input?.aura || 'none').slice(0, 40),
+    face: (input?.face || 'smile').slice(0, 40),
+  };
+  return allowed;
+}
+
+function safeDocId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `${prefix}_${Date.now()}_${rand}`.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 120);
+}
+
+function fallbackLinkCode(title: string, url: string): string {
+  const safeTitle = title.replace(/[<>&]/g, '');
+  const safeUrl = url.replace(/"/g, '&quot;');
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${safeTitle}</title></head><body style="font-family:sans-serif;padding:24px;background:#0f172a;color:#fff"><h2>${safeTitle}</h2><p><a href="${safeUrl}" style="color:#60a5fa">${safeUrl}</a></p></body></html>`;
 }
 
 function AppInner() {
   const [view, setView] = useState<AppView>('discover');
+  const [fbUser, setFbUser] = useState<FirebaseUser | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+
   const [profile, setProfile] = useState<PublicProfile | null>(null);
   const [account, setAccount] = useState<PrivateAccount | null>(null);
 
@@ -67,7 +128,12 @@ function AppInner() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authErrorCode, setAuthErrorCode] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+
+  const pendingDisplayNameRef = useRef<string | null>(null);
+  const seenNotifIdsRef = useRef<Set<string>>(new Set());
+  const initialNotifsLoadedRef = useRef(false);
 
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     try {
@@ -112,72 +178,288 @@ function AppInner() {
     }
   }, [lang]);
 
-  const fetchPublicGames = useCallback(async () => {
-    try {
-      const res = await apiRequest<{ games: GameRecord[] }>('/api/games');
-      setGames(res.games);
-      setPlayingGame((curr) => {
-        if (!curr) return null;
-        return res.games.find((g) => g.id === curr.id) || curr;
-      });
-    } catch (err) {
-      console.warn('Public games fetch error:', err);
-    } finally {
-      setLoadingGames(false);
-    }
+  // Global live listener for all public games (starts empty: 0 games until users publish)
+  useEffect(() => {
+    const gamesQuery = query(
+      collection(db, 'games'),
+      where('visibility', '==', 'public'),
+      limit(100)
+    );
+    const unsub = onSnapshot(
+      gamesQuery,
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          ...(d.data() as GameRecord),
+          id: d.id,
+        }));
+        list.sort((a, b) => {
+          const at =
+            a.createdAt && typeof a.createdAt === 'object' && 'toMillis' in a.createdAt
+              ? (a.createdAt as { toMillis: () => number }).toMillis()
+              : 0;
+          const bt =
+            b.createdAt && typeof b.createdAt === 'object' && 'toMillis' in b.createdAt
+              ? (b.createdAt as { toMillis: () => number }).toMillis()
+              : 0;
+          return bt - at;
+        });
+        setGames(list);
+        setPlayingGame((curr) => (curr ? list.find((g) => g.id === curr.id) || curr : null));
+        setLoadingGames(false);
+      },
+      (err) => {
+        console.warn('Public games read skipped:', err);
+        setLoadingGames(false);
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'games');
+        } catch {
+          // ignore
+        }
+      }
+    );
+    return unsub;
   }, []);
 
-  useEffect(() => {
-    void fetchPublicGames();
-  }, [fetchPublicGames]);
+  // Ensure Firestore publicProfile & privateAccount docs exist after Firebase sign-in
+  const ensureUserDocs = useCallback(async (user: FirebaseUser, preferredName?: string | null) => {
+    const profRef = doc(db, 'publicProfiles', user.uid);
+    const accRef = doc(db, 'privateAccounts', user.uid);
 
-  // Real-time SSE stream for global games & live developer notifications
+    const [profSnap, accSnap] = await Promise.all([getDoc(profRef), getDoc(accRef)]);
+    const rawName = (preferredName || user.displayName || user.email?.split('@')[0] || 'O‘yinchi')
+      .trim()
+      .slice(0, 40);
+
+    if (!profSnap.exists()) {
+      const username = makeSafeUsername(rawName, user.uid);
+      await setDoc(profRef, {
+        uid: user.uid,
+        username,
+        displayName: rawName || 'O‘yinchi',
+        bio: '',
+        statusMessage: '',
+        country: '',
+        avatarConfig: sanitizeAvatar(),
+        level: 1,
+        xp: 0,
+        gamesCount: 0,
+        friendsCount: 0,
+        badges: [],
+        equippedItems: [],
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    if (!accSnap.exists()) {
+      await setDoc(accRef, {
+        uid: user.uid,
+        email: (user.email || '').slice(0, 160),
+        forgeCoins: 0,
+        lastDailyClaim: '',
+        privacyProfile: 'public',
+        privacyMessages: 'everyone',
+        privacyInventory: 'public',
+        parentalMode: false,
+        soundEnabled: true,
+        themeMode: theme,
+        preferredLang: lang,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  }, [lang, theme]);
+
+  // Firebase Auth state listener
   useEffect(() => {
-    let active = true;
-    let closeStream: (() => void) | null = null;
-    void openRealtimeStream({
-      games_updated: () => {
-        void fetchPublicGames();
-      },
-      notification: (payload) => {
-        const note = payload as NotificationItem;
-        if (!note || !note.id) return;
-        setNotifications((prev) =>
-          prev.some((n) => n.id === note.id) ? prev : [note, ...prev]
-        );
-        notify(`Yangi xabar: ${note.title}`);
-      },
-    }).then((unsub) => {
-      if (active) closeStream = unsub;
-      else unsub();
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      setFbUser(user);
+      setAuthReady(true);
+      if (user) {
+        try {
+          await ensureUserDocs(user, pendingDisplayNameRef.current);
+          pendingDisplayNameRef.current = null;
+        } catch (err) {
+          console.warn('ensureUserDocs failed:', err);
+        }
+      } else {
+        setProfile(null);
+        setAccount(null);
+        setMyGames([]);
+        setFavorites([]);
+        setPurchasedGames([]);
+        setInventory([]);
+        setTransactions([]);
+        setNotifications([]);
+        setLikedIds(new Set());
+        seenNotifIdsRef.current = new Set();
+        initialNotifsLoadedRef.current = false;
+      }
     });
-    return () => {
-      active = false;
-      closeStream?.();
-    };
-  }, [profile?.uid, fetchPublicGames, notify]);
+    return unsub;
+  }, [ensureUserDocs]);
 
-  const applyWorkspace = (data: WorkspaceResponse) => {
-    if (data.token) {
-      setSessionToken(data.token);
-    }
-    setProfile(data.profile);
-    setAccount(data.account);
-    setMyGames(data.myGames);
-    setFavorites(data.favorites);
-    setPurchasedGames(data.purchasedGames);
-    setInventory(data.inventory);
-    setTransactions(data.transactions);
-    setNotifications(data.notifications);
-    if (data.account.themeMode) setTheme(data.account.themeMode);
-    if (
-      data.account.preferredLang === 'uz' ||
-      data.account.preferredLang === 'en' ||
-      data.account.preferredLang === 'ru'
-    ) {
-      setLang(data.account.preferredLang);
-    }
-  };
+  // Signed-in user's live Firestore listeners
+  const uid = fbUser?.uid;
+  useEffect(() => {
+    if (!authReady || !uid) return;
+
+    const unsubProf = onSnapshot(
+      doc(db, 'publicProfiles', uid),
+      (snap) => {
+        if (snap.exists()) setProfile(snap.data() as PublicProfile);
+      },
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.GET, `publicProfiles/${uid}`);
+        } catch {
+          // ignore
+        }
+      }
+    );
+
+    const unsubAcc = onSnapshot(
+      doc(db, 'privateAccounts', uid),
+      (snap) => {
+        if (snap.exists()) {
+          const acc = snap.data() as PrivateAccount;
+          setAccount(acc);
+          if (acc.themeMode === 'dark' || acc.themeMode === 'light') setTheme(acc.themeMode);
+          if (acc.preferredLang === 'uz' || acc.preferredLang === 'en' || acc.preferredLang === 'ru') {
+            setLang(acc.preferredLang);
+          }
+        }
+      },
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.GET, `privateAccounts/${uid}`);
+        } catch {
+          // ignore
+        }
+      }
+    );
+
+    const unsubMyGames = onSnapshot(
+      query(collection(db, 'games'), where('authorId', '==', uid), limit(100)),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ ...(d.data() as GameRecord), id: d.id }));
+        list.sort((a, b) => {
+          const at =
+            a.createdAt && typeof a.createdAt === 'object' && 'toMillis' in a.createdAt
+              ? (a.createdAt as { toMillis: () => number }).toMillis()
+              : 0;
+          const bt =
+            b.createdAt && typeof b.createdAt === 'object' && 'toMillis' in b.createdAt
+              ? (b.createdAt as { toMillis: () => number }).toMillis()
+              : 0;
+          return bt - at;
+        });
+        setMyGames(list);
+      },
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'games');
+        } catch {
+          // ignore
+        }
+      }
+    );
+
+    const unsubFavs = onSnapshot(
+      query(collection(db, 'users', uid, 'favorites'), limit(100)),
+      (snap) => {
+        setFavorites(snap.docs.map((d) => d.data() as FavoriteGame));
+      },
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.LIST, `users/${uid}/favorites`);
+        } catch {
+          // ignore
+        }
+      }
+    );
+
+    const unsubPurchased = onSnapshot(
+      query(collection(db, 'users', uid, 'purchasedGames'), limit(100)),
+      (snap) => {
+        setPurchasedGames(snap.docs.map((d) => d.data() as PurchasedGame));
+      },
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.LIST, `users/${uid}/purchasedGames`);
+        } catch {
+          // ignore
+        }
+      }
+    );
+
+    const unsubInv = onSnapshot(
+      query(collection(db, 'users', uid, 'inventory'), limit(200)),
+      (snap) => {
+        setInventory(snap.docs.map((d) => d.data() as InventoryItem));
+      },
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.LIST, `users/${uid}/inventory`);
+        } catch {
+          // ignore
+        }
+      }
+    );
+
+    const unsubTx = onSnapshot(
+      query(collection(db, 'users', uid, 'transactions'), orderBy('createdAt', 'desc'), limit(50)),
+      (snap) => {
+        setTransactions(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CoinTransaction, 'id'>) }))
+        );
+      },
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.LIST, `users/${uid}/transactions`);
+        } catch {
+          // ignore
+        }
+      }
+    );
+
+    const unsubNotifs = onSnapshot(
+      query(collection(db, 'users', uid, 'notifications'), orderBy('createdAt', 'desc'), limit(50)),
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<NotificationItem, 'id'>),
+        }));
+        if (initialNotifsLoadedRef.current) {
+          for (const n of list) {
+            if (!seenNotifIdsRef.current.has(n.id) && !n.read) {
+              notify(`Yangi xabar: ${n.title}`);
+            }
+          }
+        }
+        seenNotifIdsRef.current = new Set(list.map((n) => n.id));
+        initialNotifsLoadedRef.current = true;
+        setNotifications(list);
+      },
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.LIST, `users/${uid}/notifications`);
+        } catch {
+          // ignore
+        }
+      }
+    );
+
+    return () => {
+      unsubProf();
+      unsubAcc();
+      unsubMyGames();
+      unsubFavs();
+      unsubPurchased();
+      unsubInv();
+      unsubTx();
+      unsubNotifs();
+    };
+  }, [authReady, uid, notify]);
 
   const favoriteIds = useMemo(() => new Set(favorites.map((f) => f.gameId)), [favorites]);
   const purchasedIds = useMemo(() => new Set(purchasedGames.map((p) => p.gameId)), [purchasedGames]);
@@ -190,106 +472,110 @@ function AppInner() {
 
   const handleOpenAuth = () => {
     setAuthError(null);
+    setAuthErrorCode(null);
     setAuthModalOpen(true);
+  };
+
+  const handleAuthFailure = (err: unknown) => {
+    const code =
+      err && typeof err === 'object' && 'code' in err ? String((err as { code: unknown }).code) : null;
+    setAuthErrorCode(code);
+    setAuthError(mapFirebaseAuthError(err));
+  };
+
+  const handleGoogleSignIn = async () => {
+    setSigningIn(true);
+    setAuthError(null);
+    setAuthErrorCode(null);
+    try {
+      const user = await signInWithGoogle();
+      await ensureUserDocs(user, user.displayName);
+      setAuthModalOpen(false);
+      notify(`Xush kelibsiz, ${user.displayName || 'O‘yinchi'}!`);
+    } catch (err) {
+      handleAuthFailure(err);
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleEmailRegister = async (displayName: string, email: string, password: string) => {
+    setSigningIn(true);
+    setAuthError(null);
+    setAuthErrorCode(null);
+    try {
+      pendingDisplayNameRef.current = displayName;
+      const { user } = await registerWithEmail(displayName, email, password);
+      await ensureUserDocs(user, displayName);
+      setAuthModalOpen(false);
+      notify(`Yangi global akkount ochildi: ${displayName}`);
+    } catch (err) {
+      pendingDisplayNameRef.current = null;
+      handleAuthFailure(err);
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleEmailLogin = async (email: string, password: string) => {
+    setSigningIn(true);
+    setAuthError(null);
+    setAuthErrorCode(null);
+    try {
+      const user = await signInWithEmail(email, password);
+      await ensureUserDocs(user, user.displayName);
+      setAuthModalOpen(false);
+      notify(`Xush kelibsiz, ${user.displayName || email}!`);
+    } catch (err) {
+      handleAuthFailure(err);
+    } finally {
+      setSigningIn(false);
+    }
   };
 
   const handleQuickSignIn = async (displayName: string) => {
     setSigningIn(true);
     setAuthError(null);
+    setAuthErrorCode(null);
     try {
-      const data = await apiRequest<WorkspaceResponse>('/api/auth/quick', {
-        method: 'POST',
-        body: { displayName },
-      });
-      applyWorkspace(data);
+      pendingDisplayNameRef.current = displayName;
+      const { user } = await signInQuickAnonymous(displayName);
+      await ensureUserDocs(user, displayName);
       setAuthModalOpen(false);
-      notify(`Xush kelibsiz, ${data.profile.displayName}! Endi baza va chat ochiq.`);
+      notify(`Tezkor global akkount ochildi: ${displayName}`);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Kirishda xatolik');
-    } finally {
-      setSigningIn(false);
-    }
-  };
-
-  const handleRegister = async (
-    displayName: string,
-    username: string,
-    email: string,
-    password: string
-  ) => {
-    setSigningIn(true);
-    setAuthError(null);
-    try {
-      const data = await apiRequest<WorkspaceResponse>('/api/auth/register', {
-        method: 'POST',
-        body: { displayName, username, email, password },
-      });
-      applyWorkspace(data);
-      setAuthModalOpen(false);
-      notify(`Yangi global akkount ochildi: @${data.profile.username}`);
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Ro‘yxatdan o‘tishda xatolik');
-    } finally {
-      setSigningIn(false);
-    }
-  };
-
-  const handleLogin = async (identifier: string, password: string) => {
-    setSigningIn(true);
-    setAuthError(null);
-    try {
-      const data = await apiRequest<WorkspaceResponse>('/api/auth/login', {
-        method: 'POST',
-        body: { identifier, password },
-      });
-      applyWorkspace(data);
-      setAuthModalOpen(false);
-      notify(`Xush kelibsiz, ${data.profile.displayName}!`);
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Login yoki parol noto‘g‘ri');
+      pendingDisplayNameRef.current = null;
+      handleAuthFailure(err);
     } finally {
       setSigningIn(false);
     }
   };
 
   const handleSignOut = async () => {
-    await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
-    setSessionToken(null);
-    setProfile(null);
-    setAccount(null);
-    setMyGames([]);
-    setFavorites([]);
-    setPurchasedGames([]);
-    setInventory([]);
-    setTransactions([]);
-    setNotifications([]);
-    setLikedIds(new Set());
+    await firebaseSignOut().catch(() => {});
     notify('Akkountdan chiqdingiz');
     setView('discover');
   };
 
   const handlePlayGame = async (game: GameRecord) => {
     setPlayingGame(game);
-    if (profile) {
-      apiRequest<{ liked: boolean }>(`/api/games/${game.id}/liked`)
-        .then((r) => {
+    if (fbUser) {
+      getDoc(doc(db, 'games', game.id, 'likes', fbUser.uid))
+        .then((snap) => {
           setLikedIds((prev) => {
             const next = new Set(prev);
-            if (r.liked) next.add(game.id);
+            if (snap.exists()) next.add(game.id);
             else next.delete(game.id);
             return next;
           });
         })
         .catch(() => {});
-    }
-    if (game.visibility === 'public') {
-      apiRequest<{ game: GameRecord }>(`/api/games/${game.id}/play`, { method: 'POST' })
-        .then((r) => {
-          setGames((prev) => prev.map((g) => (g.id === game.id ? r.game : g)));
-          setMyGames((prev) => prev.map((g) => (g.id === game.id ? r.game : g)));
-          setPlayingGame((curr) => (curr && curr.id === game.id ? r.game : curr));
-        })
-        .catch(() => {});
+
+      if (game.visibility === 'public') {
+        updateDoc(doc(db, 'games', game.id), {
+          playsCount: increment(1),
+        }).catch(() => {});
+      }
     }
   };
 
@@ -303,20 +589,15 @@ function AppInner() {
     }
     downloadGameToDevice(game);
     notify(`"${game.title}" telefonga oflayn HTML fayl sifatida yuklandi!`);
-    apiRequest<{ game: GameRecord; profile: PublicProfile | null }>(
-      `/api/games/${game.id}/download`,
-      { method: 'POST' }
-    )
-      .then((r) => {
-        if (r.profile) setProfile(r.profile);
-        setGames((prev) => prev.map((g) => (g.id === game.id ? r.game : g)));
-        setPlayingGame((curr) => (curr && curr.id === game.id ? r.game : curr));
-      })
-      .catch(() => {});
+    if (fbUser && game.visibility === 'public') {
+      updateDoc(doc(db, 'games', game.id), {
+        downloadsCount: increment(1),
+      }).catch(() => {});
+    }
   };
 
   const handleToggleLike = async (game: GameRecord) => {
-    if (!profile) {
+    if (!profile || !fbUser) {
       handleOpenAuth();
       return;
     }
@@ -324,41 +605,59 @@ function AppInner() {
       notify('Faqat ommaviy loyihalarga like bosish mumkin');
       return;
     }
+    const likeRef = doc(db, 'games', game.id, 'likes', fbUser.uid);
+    const already = likedIds.has(game.id);
     try {
-      const r = await apiRequest<{ liked: boolean; likesCount: number }>(
-        `/api/games/${game.id}/like`,
-        { method: 'POST' }
-      );
-      setLikedIds((prev) => {
-        const next = new Set(prev);
-        if (r.liked) next.add(game.id);
-        else next.delete(game.id);
-        return next;
-      });
-      setGames((prev) => prev.map((g) => (g.id === game.id ? { ...g, likesCount: r.likesCount } : g)));
-      setMyGames((prev) => prev.map((g) => (g.id === game.id ? { ...g, likesCount: r.likesCount } : g)));
-      setPlayingGame((curr) =>
-        curr && curr.id === game.id ? { ...curr, likesCount: r.likesCount } : curr
-      );
+      if (already) {
+        await deleteDoc(likeRef);
+        await updateDoc(doc(db, 'games', game.id), { likesCount: increment(-1) });
+        setLikedIds((prev) => {
+          const next = new Set(prev);
+          next.delete(game.id);
+          return next;
+        });
+      } else {
+        await setDoc(likeRef, { userId: fbUser.uid, createdAt: serverTimestamp() });
+        await updateDoc(doc(db, 'games', game.id), { likesCount: increment(1) });
+        setLikedIds((prev) => new Set(prev).add(game.id));
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Xatolik');
+      handleFirestoreError(err, OperationType.WRITE, `games/${game.id}/likes/${fbUser.uid}`);
     }
   };
 
   const handleToggleFavorite = async (game: GameRecord) => {
-    if (!profile) {
+    if (!profile || !fbUser) {
       handleOpenAuth();
       return;
     }
+    const favRef = doc(db, 'users', fbUser.uid, 'favorites', game.id);
+    const already = favoriteIds.has(game.id);
     try {
-      const r = await apiRequest<{ favorited: boolean; favorites: FavoriteGame[] }>(
-        `/api/games/${game.id}/favorite`,
-        { method: 'POST' }
-      );
-      setFavorites(r.favorites);
-      notify(r.favorited ? 'Sevimlilarga saqlandi!' : 'Sevimlilardan olib tashlandi');
+      if (already) {
+        await deleteDoc(favRef);
+        if (game.visibility === 'public') {
+          await updateDoc(doc(db, 'games', game.id), { favoritesCount: increment(-1) }).catch(() => {});
+        }
+        notify('Sevimlilardan olib tashlandi');
+      } else {
+        await setDoc(favRef, {
+          gameId: game.id,
+          title: game.title.slice(0, 64),
+          genre: game.genre.slice(0, 24),
+          coverKey: (game.coverKey || 'neon').slice(0, 64),
+          authorName: game.authorName.slice(0, 40),
+          createdAt: serverTimestamp(),
+        });
+        if (game.visibility === 'public') {
+          await updateDoc(doc(db, 'games', game.id), { favoritesCount: increment(1) }).catch(() => {});
+        }
+        notify('Sevimlilarga saqlandi!');
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Xatolik');
+      handleFirestoreError(err, OperationType.WRITE, `users/${fbUser.uid}/favorites/${game.id}`);
     }
   };
 
@@ -381,142 +680,257 @@ function AppInner() {
     rewardCoins: number;
     code: string;
   }) => {
-    if (!profile || !account) {
+    if (!profile || !account || !fbUser) {
       handleOpenAuth();
       return;
     }
+    const cleanUrl = (draft.externalUrl || '').trim().slice(0, 500);
+    const validUrl = cleanUrl && /^https?:\/\/.+/i.test(cleanUrl) ? cleanUrl : '';
+    const safeCode =
+      draft.code && draft.code.trim().length >= 10
+        ? draft.code.slice(0, 180000)
+        : fallbackLinkCode(draft.title, validUrl || 'https://example.com');
+    const safeCoverData = (draft.coverDataUrl || '').slice(0, 140000);
+    const safePrice = Math.max(0, Math.min(5000, Math.floor(draft.price || 0)));
+    const safeQuality = Math.max(0, Math.min(100, Math.floor(draft.qualityScore || 0)));
+    const safeReward = Math.max(0, Math.min(600, Math.floor(draft.rewardCoins || 0)));
+
     try {
       if (draft.editingId) {
-        const res = await apiRequest<{ game: GameRecord }>(`/api/games/${draft.editingId}`, {
-          method: 'PATCH',
-          body: draft,
+        const existing = myGames.find((g) => g.id === draft.editingId);
+        const nextVersion = (existing?.version ?? 1) + 1;
+        await updateDoc(doc(db, 'games', draft.editingId), {
+          title: draft.title.trim().slice(0, 64),
+          description: draft.description.trim().slice(0, 400),
+          genre: draft.genre,
+          itemType: draft.itemType,
+          sourceMode: draft.sourceMode,
+          externalUrl: validUrl,
+          coverKey: (draft.coverKey || 'neon').slice(0, 64),
+          coverDataUrl: safeCoverData,
+          accentColor: (draft.accentColor || '#2563EB').slice(0, 16),
+          code: safeCode,
+          controlsHint: draft.controlsHint.trim().slice(0, 160),
+          visibility: draft.visibility,
+          mobileReady: Boolean(draft.mobileReady),
+          price: safePrice,
+          qualityScore: safeQuality,
+          version: nextVersion,
+          updatedAt: serverTimestamp(),
         });
-        setMyGames((prev) => prev.map((g) => (g.id === res.game.id ? res.game : g)));
-        notify(`"${res.game.title}" yangilandi (v${res.game.version})!`);
+        notify(`"${draft.title}" yangilandi (v${nextVersion})!`);
       } else {
-        const res = await apiRequest<{
-          game: GameRecord;
-          reward: number;
-          account: PrivateAccount;
-          profile: PublicProfile;
-          transaction: CoinTransaction;
-        }>('/api/games', {
-          method: 'POST',
-          body: draft,
+        const gid = safeDocId('game');
+        await setDoc(doc(db, 'games', gid), {
+          id: gid,
+          title: draft.title.trim().slice(0, 64),
+          description: draft.description.trim().slice(0, 400),
+          genre: draft.genre,
+          itemType: draft.itemType,
+          sourceMode: draft.sourceMode,
+          externalUrl: validUrl,
+          coverKey: (draft.coverKey || 'neon').slice(0, 64),
+          coverDataUrl: safeCoverData,
+          accentColor: (draft.accentColor || '#2563EB').slice(0, 16),
+          code: safeCode,
+          controlsHint: draft.controlsHint.trim().slice(0, 160),
+          authorId: fbUser.uid,
+          authorName: profile.displayName.slice(0, 40),
+          authorHandle: profile.username.slice(0, 24),
+          visibility: draft.visibility,
+          mobileReady: Boolean(draft.mobileReady),
+          price: safePrice,
+          qualityScore: safeQuality,
+          playsCount: 0,
+          likesCount: 0,
+          favoritesCount: 0,
+          downloadsCount: 0,
+          version: 1,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
         });
-        setMyGames((prev) => [res.game, ...prev]);
-        setAccount(res.account);
-        setProfile(res.profile);
-        setTransactions((prev) => [res.transaction, ...prev]);
+
+        await updateDoc(doc(db, 'publicProfiles', fbUser.uid), {
+          gamesCount: increment(1),
+          xp: increment(50),
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+
+        if (safeReward > 0) {
+          await updateDoc(doc(db, 'privateAccounts', fbUser.uid), {
+            forgeCoins: Math.min(1000000, account.forgeCoins + safeReward),
+            lastDailyClaim: account.lastDailyClaim || '',
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+
+          await addDoc(collection(db, 'users', fbUser.uid, 'transactions'), {
+            amount: safeReward,
+            type: 'publish',
+            description: `Nashr mukofoti: ${draft.title}`.slice(0, 120),
+            createdAt: serverTimestamp(),
+          }).catch(() => {});
+        }
+
         notify(
-          res.game.visibility === 'public'
-            ? `"${res.game.title}" chop etildi — butun dunyoga darhol ko‘rinadi! (+${res.reward} FC)`
-            : `"${res.game.title}" shaxsiy sifatida saqlandi! (+${res.reward} FC)`
+          draft.visibility === 'public'
+            ? `"${draft.title}" chop etildi — butun dunyoga darhol ko‘rinadi! (+${safeReward} FC)`
+            : `"${draft.title}" shaxsiy sifatida saqlandi! (+${safeReward} FC)`
         );
       }
-      await fetchPublicGames();
       setStudioInitialGame(null);
       setView('discover');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Chop etishda xatolik');
+      handleFirestoreError(err, OperationType.WRITE, 'games');
     }
   };
 
   const handleSaveProfile = async (patch: Partial<PublicProfile>) => {
-    if (!profile) return;
+    if (!profile || !fbUser) return;
+    const cleanPatch: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (typeof patch.username === 'string') {
+      const cleaned = patch.username.replace(/[^a-zA-Z0-9_]/g, '').slice(0, 24);
+      if (cleaned.length >= 3) cleanPatch.username = cleaned;
+    }
+    if (typeof patch.displayName === 'string' && patch.displayName.trim()) {
+      cleanPatch.displayName = patch.displayName.trim().slice(0, 40);
+    }
+    if (typeof patch.bio === 'string') cleanPatch.bio = patch.bio.slice(0, 240);
+    if (typeof patch.statusMessage === 'string') cleanPatch.statusMessage = patch.statusMessage.slice(0, 100);
+    if (typeof patch.country === 'string') cleanPatch.country = patch.country.slice(0, 40);
+    if (patch.avatarConfig) cleanPatch.avatarConfig = sanitizeAvatar(patch.avatarConfig);
+    if (Array.isArray(patch.equippedItems)) {
+      cleanPatch.equippedItems = patch.equippedItems.slice(0, 60);
+    }
     try {
-      const res = await apiRequest<{ profile: PublicProfile }>('/api/me/profile', {
-        method: 'PATCH',
-        body: patch,
-      });
-      setProfile(res.profile);
+      await updateDoc(doc(db, 'publicProfiles', fbUser.uid), cleanPatch);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Profilni saqlashda xatolik');
+      handleFirestoreError(err, OperationType.UPDATE, `publicProfiles/${fbUser.uid}`);
     }
   };
 
   const handleSaveAccount = async (patch: Partial<PrivateAccount>) => {
-    if (!account) return;
+    if (!account || !fbUser) return;
+    const cleanPatch: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (patch.privacyProfile) cleanPatch.privacyProfile = patch.privacyProfile;
+    if (patch.privacyMessages) cleanPatch.privacyMessages = patch.privacyMessages;
+    if (patch.privacyInventory) cleanPatch.privacyInventory = patch.privacyInventory;
+    if (typeof patch.parentalMode === 'boolean') cleanPatch.parentalMode = patch.parentalMode;
+    if (typeof patch.soundEnabled === 'boolean') cleanPatch.soundEnabled = patch.soundEnabled;
+    if (patch.themeMode === 'light' || patch.themeMode === 'dark') {
+      cleanPatch.themeMode = patch.themeMode;
+    }
+    if (patch.preferredLang === 'uz' || patch.preferredLang === 'en' || patch.preferredLang === 'ru') {
+      cleanPatch.preferredLang = patch.preferredLang;
+    }
     try {
-      const res = await apiRequest<{ account: PrivateAccount }>('/api/me/account', {
-        method: 'PATCH',
-        body: patch,
-      });
-      setAccount(res.account);
+      await updateDoc(doc(db, 'privateAccounts', fbUser.uid), cleanPatch);
       notify('Sozlamalar saqlandi');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Sozlamalarni saqlashda xatolik');
+      handleFirestoreError(err, OperationType.UPDATE, `privateAccounts/${fbUser.uid}`);
     }
   };
 
   const handleClaimDaily = async () => {
-    if (!account || !canClaimDaily) return;
+    if (!account || !fbUser || !canClaimDaily) return;
     try {
-      const res = await apiRequest<{
-        account: PrivateAccount;
-        profile: PublicProfile;
-        transaction: CoinTransaction;
-      }>('/api/me/daily', { method: 'POST' });
-      setAccount(res.account);
-      setProfile(res.profile);
-      setTransactions((prev) => [res.transaction, ...prev]);
+      await updateDoc(doc(db, 'privateAccounts', fbUser.uid), {
+        forgeCoins: Math.min(1000000, account.forgeCoins + 100),
+        lastDailyClaim: todayKey(),
+        updatedAt: serverTimestamp(),
+      });
+      await addDoc(collection(db, 'users', fbUser.uid, 'transactions'), {
+        amount: 100,
+        type: 'daily',
+        description: 'Kunlik mukofot bonusi',
+        createdAt: serverTimestamp(),
+      }).catch(() => {});
       notify('Kunlik mukofot: +100 ForgeCoins qo‘shildi!');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Xatolik');
+      handleFirestoreError(err, OperationType.UPDATE, `privateAccounts/${fbUser.uid}`);
     }
   };
 
   const handleBuyItem = async (item: ShopCatalogItem) => {
-    if (!account || !profile) {
+    if (!account || !profile || !fbUser) {
       handleOpenAuth();
       return;
     }
+    if (ownedIds.has(item.id)) return;
+    if (account.forgeCoins < item.price) {
+      notify('ForgeCoins yetarli emas!');
+      return;
+    }
     try {
-      const res = await apiRequest<{
-        account: PrivateAccount;
-        profile: PublicProfile;
-        item: InventoryItem;
-        transaction: CoinTransaction;
-      }>('/api/me/shop/buy', {
-        method: 'POST',
-        body: {
-          itemId: item.id,
-          name: item.name,
-          category: item.category,
-          price: item.price,
-        },
+      await updateDoc(doc(db, 'privateAccounts', fbUser.uid), {
+        forgeCoins: account.forgeCoins - item.price,
+        lastDailyClaim: account.lastDailyClaim || '',
+        updatedAt: serverTimestamp(),
       });
-      setAccount(res.account);
-      setProfile(res.profile);
-      setInventory((prev) => [res.item, ...prev]);
-      setTransactions((prev) => [res.transaction, ...prev]);
+      await setDoc(doc(db, 'users', fbUser.uid, 'inventory', item.id), {
+        itemId: item.id,
+        name: item.name.slice(0, 60),
+        category: item.category,
+        price: item.price,
+        purchasedAt: serverTimestamp(),
+      });
+      await addDoc(collection(db, 'users', fbUser.uid, 'transactions'), {
+        amount: -item.price,
+        type: 'shop',
+        description: `Do‘kon: ${item.name}`.slice(0, 120),
+        createdAt: serverTimestamp(),
+      }).catch(() => {});
       notify(`"${item.name}" inventaringizga qo‘shildi!`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Xarid xatoligi');
+      handleFirestoreError(err, OperationType.WRITE, `users/${fbUser.uid}/inventory/${item.id}`);
     }
   };
 
   const handleBuyGame = async (game: GameRecord) => {
-    if (!account || !profile) {
+    if (!account || !profile || !fbUser) {
       handleOpenAuth();
       return;
     }
     const price = game.price ?? 0;
     if (price === 0 || game.authorId === profile.uid || purchasedIds.has(game.id)) return;
+    if (account.forgeCoins < price) {
+      notify(`ForgeCoins yetarli emas (${price} FC kerak).`);
+      return;
+    }
     try {
-      const res = await apiRequest<{
-        account: PrivateAccount;
-        profile: PublicProfile;
-        purchase: PurchasedGame;
-        transaction: CoinTransaction;
-      }>(`/api/games/${game.id}/buy`, { method: 'POST' });
-      setAccount(res.account);
-      setProfile(res.profile);
-      setPurchasedGames((prev) => [res.purchase, ...prev]);
-      setTransactions((prev) => [res.transaction, ...prev]);
+      await updateDoc(doc(db, 'privateAccounts', fbUser.uid), {
+        forgeCoins: account.forgeCoins - price,
+        lastDailyClaim: account.lastDailyClaim || '',
+        updatedAt: serverTimestamp(),
+      });
+      await setDoc(doc(db, 'users', fbUser.uid, 'purchasedGames', game.id), {
+        gameId: game.id,
+        title: game.title.slice(0, 64),
+        price,
+        authorName: game.authorName.slice(0, 40),
+        purchasedAt: serverTimestamp(),
+      });
+      await addDoc(collection(db, 'users', fbUser.uid, 'transactions'), {
+        amount: -price,
+        type: 'shop',
+        description: `Sotib olindi: ${game.title}`.slice(0, 120),
+        createdAt: serverTimestamp(),
+      }).catch(() => {});
+      await addDoc(collection(db, 'users', game.authorId, 'notifications'), {
+        title: `Yangi xarid: ${game.title}`.slice(0, 80),
+        body: `${profile.displayName} (@${profile.username}) loyihangizni ${price} FC ga sotib oldi!`.slice(0, 200),
+        category: 'reward',
+        read: false,
+        createdAt: serverTimestamp(),
+      }).catch(() => {});
       notify(`"${game.title}" muvaffaqiyatli sotib olindi! Endi kod va yuklash ochiq.`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Xarid xatoligi');
+      handleFirestoreError(err, OperationType.WRITE, `users/${fbUser.uid}/purchasedGames/${game.id}`);
     }
   };
 
@@ -538,27 +952,25 @@ function AppInner() {
   const handleToggleGameVisibility = async (game: GameRecord) => {
     const nextVis = game.visibility === 'public' ? 'private' : 'public';
     try {
-      const res = await apiRequest<{ game: GameRecord }>(`/api/games/${game.id}`, {
-        method: 'PATCH',
-        body: { visibility: nextVis, bumpVersion: false },
+      await updateDoc(doc(db, 'games', game.id), {
+        visibility: nextVis,
+        updatedAt: serverTimestamp(),
       });
-      setMyGames((prev) => prev.map((g) => (g.id === game.id ? res.game : g)));
-      await fetchPublicGames();
       notify(nextVis === 'public' ? 'Ommaviy qilindi — hamma ko‘radi!' : 'Yashirildi (faqat siz)');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Xatolik');
+      handleFirestoreError(err, OperationType.UPDATE, `games/${game.id}`);
     }
   };
 
   const handleDeleteGame = async (game: GameRecord) => {
+    if (!fbUser) return;
     try {
-      const res = await apiRequest<{ ok: boolean; profile: PublicProfile }>(
-        `/api/games/${game.id}`,
-        { method: 'DELETE' }
-      );
-      setMyGames((prev) => prev.filter((g) => g.id !== game.id));
-      setGames((prev) => prev.filter((g) => g.id !== game.id));
-      if (res.profile) setProfile(res.profile);
+      await deleteDoc(doc(db, 'games', game.id));
+      await updateDoc(doc(db, 'publicProfiles', fbUser.uid), {
+        gamesCount: Math.max(0, (profile?.gamesCount ?? 1) - 1),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
       if (playingGame?.id === game.id) setPlayingGame(null);
       if (studioInitialGame?.id === game.id) {
         setStudioInitialGame(null);
@@ -567,22 +979,29 @@ function AppInner() {
       notify(`"${game.title}" o‘chirildi`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'O‘chirishda xatolik');
+      handleFirestoreError(err, OperationType.DELETE, `games/${game.id}`);
     }
   };
 
   const handleMarkNotificationRead = async (id: string) => {
+    if (!fbUser) return;
     try {
-      await apiRequest(`/api/me/notifications/${id}/read`, { method: 'POST' });
-      setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
+      await updateDoc(doc(db, 'users', fbUser.uid, 'notifications', id), { read: true });
     } catch {
       // ignore
     }
   };
 
   const handleMarkAllNotificationsRead = async () => {
+    if (!fbUser) return;
+    const unread = notifications.filter((n) => !n.read);
+    if (unread.length === 0) return;
     try {
-      await apiRequest('/api/me/notifications/read-all', { method: 'POST' });
-      setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+      const batch = writeBatch(db);
+      for (const n of unread) {
+        batch.update(doc(db, 'users', fbUser.uid, 'notifications', n.id), { read: true });
+      }
+      await batch.commit();
       notify('Barcha xabarlar o‘qildi deb belgilandi');
     } catch {
       // ignore
@@ -590,9 +1009,9 @@ function AppInner() {
   };
 
   const handleDeleteNotification = async (id: string) => {
+    if (!fbUser) return;
     try {
-      await apiRequest(`/api/me/notifications/${id}`, { method: 'DELETE' });
-      setNotifications((prev) => prev.filter((n) => n.id !== id));
+      await deleteDoc(doc(db, 'users', fbUser.uid, 'notifications', id));
     } catch {
       // ignore
     }
@@ -759,6 +1178,7 @@ function AppInner() {
             lang={lang}
             onChangeLang={(code) => {
               setLang(code);
+              if (account) void handleSaveAccount({ preferredLang: code });
               notify(code === 'uz' ? 'Til: O‘zbekcha' : code === 'en' ? 'Language: English' : 'Язык: Русский');
             }}
             onPlayGame={handlePlayGame}
@@ -858,11 +1278,16 @@ function AppInner() {
         open={authModalOpen}
         busy={signingIn}
         error={authError}
+        errorCode={authErrorCode}
         onClose={() => setAuthModalOpen(false)}
-        onClearError={() => setAuthError(null)}
+        onClearError={() => {
+          setAuthError(null);
+          setAuthErrorCode(null);
+        }}
+        onGoogleSignIn={handleGoogleSignIn}
+        onEmailRegister={handleEmailRegister}
+        onEmailLogin={handleEmailLogin}
         onQuickSignIn={handleQuickSignIn}
-        onRegister={handleRegister}
-        onLogin={handleLogin}
       />
 
       {toast && (

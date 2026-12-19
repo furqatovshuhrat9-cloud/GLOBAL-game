@@ -1,5 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  increment,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+import {
   Check,
   MessageCircle,
   Plus,
@@ -10,7 +26,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { apiRequest, openRealtimeStream } from '../lib/api';
+import { OperationType, auth, db, handleFirestoreError } from '../lib/firebase';
 import { TRANSLATIONS } from '../lib/i18n';
 import { AvatarCanvas } from './AvatarCanvas';
 import type {
@@ -57,122 +73,199 @@ export function SocialView({ profile, lang, onRequireAuth, onNotify }: Props) {
   const [sendingMsg, setSendingMsg] = useState(false);
   const endRef = useRef<HTMLDivElement | null>(null);
 
-  const loadDirectory = async () => {
-    try {
-      const [pRes, gRes] = await Promise.all([
-        apiRequest<{ profiles: PublicProfile[] }>('/api/profiles'),
-        apiRequest<{ groups: (GroupRecord & { joined?: boolean })[] }>('/api/groups'),
-      ]);
-      setPlayers(pRes.profiles);
-      setGroups(gRes.groups);
-      setJoinedGroupIds(new Set(gRes.groups.filter((g) => g.joined).map((g) => g.id)));
-    } catch (err) {
-      console.warn('Directory read skipped:', err);
-    }
-  };
-
+  // Global players & groups listeners
   useEffect(() => {
-    void loadDirectory();
+    const unsubProfiles = onSnapshot(
+      query(collection(db, 'publicProfiles'), limit(100)),
+      (snap) => {
+        setPlayers(snap.docs.map((d) => d.data() as PublicProfile));
+      },
+      (err) => {
+        console.warn('Public profiles read skipped:', err);
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'publicProfiles');
+        } catch {
+          // ignore
+        }
+      }
+    );
+
+    const unsubGroups = onSnapshot(
+      query(collection(db, 'groups'), limit(50)),
+      (snap) => {
+        setGroups(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<GroupRecord, 'id'>) }))
+        );
+      },
+      (err) => {
+        console.warn('Groups read skipped:', err);
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'groups');
+        } catch {
+          // ignore
+        }
+      }
+    );
+
+    return () => {
+      unsubProfiles();
+      unsubGroups();
+    };
   }, []);
 
+  // Check group memberships when viewing groups
+  const uid = profile?.uid;
   useEffect(() => {
-    if (!profile) {
+    if (!uid || tab !== 'groups' || groups.length === 0) return;
+    let active = true;
+    Promise.all(
+      groups.map(async (g) => {
+        try {
+          const snap = await getDoc(doc(db, 'groups', g.id, 'members', uid));
+          return snap.exists() ? g.id : null;
+        } catch {
+          return null;
+        }
+      })
+    ).then((ids) => {
+      if (!active) return;
+      setJoinedGroupIds(new Set(ids.filter((x): x is string => Boolean(x))));
+    });
+    return () => {
+      active = false;
+    };
+  }, [uid, tab, groups]);
+
+  // Friend requests & chats listeners (scoped to signed-in user per security rules)
+  useEffect(() => {
+    if (!uid) {
       setRequests([]);
       setThreads([]);
       setMessages([]);
       return;
     }
-    let active = true;
-    const loadFriendsAndChats = async () => {
-      try {
-        const [fRes, tRes] = await Promise.all([
-          apiRequest<{ requests: FriendRequest[] }>('/api/friends'),
-          apiRequest<{ threads: ChatThread[] }>('/api/chats'),
-        ]);
-        if (active) {
-          setRequests(fRes.requests);
-          setThreads(tRes.threads);
+
+    let outgoing: FriendRequest[] = [];
+    let incoming: FriendRequest[] = [];
+    const mergeRequests = () => {
+      const map = new Map<string, FriendRequest>();
+      for (const r of [...outgoing, ...incoming]) map.set(r.id, r);
+      setRequests(Array.from(map.values()));
+    };
+
+    const unsubOut = onSnapshot(
+      query(collection(db, 'friendRequests'), where('fromUid', '==', uid), limit(100)),
+      (snap) => {
+        outgoing = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<FriendRequest, 'id'>),
+        }));
+        mergeRequests();
+      },
+      (err) => {
+        console.warn('Outgoing friends read skipped:', err);
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'friendRequests');
+        } catch {
+          // ignore
         }
-      } catch (err) {
-        console.warn('Social load skipped:', err);
       }
-    };
-    void loadFriendsAndChats();
+    );
+
+    const unsubIn = onSnapshot(
+      query(collection(db, 'friendRequests'), where('toUid', '==', uid), limit(100)),
+      (snap) => {
+        incoming = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<FriendRequest, 'id'>),
+        }));
+        mergeRequests();
+      },
+      (err) => {
+        console.warn('Incoming friends read skipped:', err);
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'friendRequests');
+        } catch {
+          // ignore
+        }
+      }
+    );
+
+    const unsubChats = onSnapshot(
+      query(
+        collection(db, 'chats'),
+        where('participants', 'array-contains', uid),
+        limit(50)
+      ),
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          ...(d.data() as ChatThread),
+          id: d.id,
+        }));
+        list.sort((a, b) => {
+          const at =
+            a.updatedAt && typeof a.updatedAt === 'object' && 'toMillis' in a.updatedAt
+              ? (a.updatedAt as { toMillis: () => number }).toMillis()
+              : 0;
+          const bt =
+            b.updatedAt && typeof b.updatedAt === 'object' && 'toMillis' in b.updatedAt
+              ? (b.updatedAt as { toMillis: () => number }).toMillis()
+              : 0;
+          return bt - at;
+        });
+        setThreads(list);
+      },
+      (err) => {
+        console.warn('Chats read skipped:', err);
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'chats');
+        } catch {
+          // ignore
+        }
+      }
+    );
+
     return () => {
-      active = false;
+      unsubOut();
+      unsubIn();
+      unsubChats();
     };
-  }, [profile]);
+  }, [uid]);
 
-  const activeChatId = profile && activePeer ? makeChatId(profile.uid, activePeer.uid) : '';
+  const activeChatId = uid && activePeer ? makeChatId(uid, activePeer.uid) : '';
+  const activeThreadExists = Boolean(activeChatId && threads.some((tr) => tr.id === activeChatId));
 
-  // Load messages for selected peer
+  // Real-time messages listener only when the chat document already exists
   useEffect(() => {
-    if (!profile || !activePeer) {
+    if (!uid || !activeChatId || !activeThreadExists) {
       setMessages([]);
       return;
     }
-    let active = true;
-    apiRequest<{ chatId: string; messages: ChatMessage[] }>(
-      `/api/chats/${activePeer.uid}/messages`
-    )
-      .then((res) => {
-        if (active) {
-          setMessages(res.messages);
-          window.setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 80);
-        }
-      })
-      .catch((err) => {
-        console.warn('Messages read skipped:', err);
-      });
-    return () => {
-      active = false;
-    };
-  }, [profile, activePeer]);
-
-  // Real-time SSE updates for global players, friend requests, and instant chat messages!
-  useEffect(() => {
-    let active = true;
-    let closeStream: (() => void) | null = null;
-    void openRealtimeStream({
-      profiles_updated: () => {
-        void loadDirectory();
+    const msgsPath = `chats/${activeChatId}/messages`;
+    const q = query(
+      collection(db, 'chats', activeChatId, 'messages'),
+      orderBy('createdAt', 'asc'),
+      limit(150)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        setMessages(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ChatMessage, 'id'>) }))
+        );
+        window.setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 80);
       },
-      friends_updated: () => {
-        if (!profile) return;
-        void apiRequest<{ requests: FriendRequest[] }>('/api/friends')
-          .then((res) => {
-            if (active) setRequests(res.requests);
-          })
-          .catch(() => {});
-      },
-      chat_message: (payload) => {
-        const data = payload as {
-          chatId?: string;
-          thread?: ChatThread;
-          message?: ChatMessage;
-        };
-        if (data.thread) {
-          setThreads((prev) => [
-            data.thread!,
-            ...prev.filter((tr) => tr.id !== data.thread!.id),
-          ]);
+      (err) => {
+        console.warn('Messages snapshot skipped:', err);
+        try {
+          handleFirestoreError(err, OperationType.LIST, msgsPath);
+        } catch {
+          // ignore
         }
-        if (data.message && data.chatId && data.chatId === activeChatId) {
-          setMessages((prev) =>
-            prev.some((m) => m.id === data.message!.id) ? prev : [...prev, data.message!]
-          );
-          window.setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 80);
-        }
-      },
-    }).then((unsub) => {
-      if (active) closeStream = unsub;
-      else unsub();
-    });
-    return () => {
-      active = false;
-      closeStream?.();
-    };
-  }, [profile, activeChatId]);
+      }
+    );
+    return unsub;
+  }, [uid, activeChatId, activeThreadExists]);
 
   const startChatWith = (peer: { uid: string; name: string; handle: string }) => {
     if (!profile) {
@@ -186,77 +279,142 @@ export function SocialView({ profile, lang, onRequireAuth, onNotify }: Props) {
 
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!profile || !activePeer) return;
+    if (!profile || !auth.currentUser || !activePeer) {
+      onRequireAuth();
+      return;
+    }
     const clean = msgText.trim();
     if (!clean) return;
     setSendingMsg(true);
+    const chatId = makeChatId(profile.uid, activePeer.uid);
+    const chatPath = `chats/${chatId}`;
     try {
-      const res = await apiRequest<{
-        chatId: string;
-        thread: ChatThread;
-        message: ChatMessage;
-      }>(`/api/chats/${activePeer.uid}/messages`, {
-        method: 'POST',
-        body: { text: clean.slice(0, 800) },
+      if (threads.some((tr) => tr.id === chatId)) {
+        await updateDoc(doc(db, 'chats', chatId), {
+          lastMessage: clean.slice(0, 200),
+          lastSenderId: profile.uid,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(doc(db, 'chats', chatId), {
+          id: chatId,
+          participants: [profile.uid, activePeer.uid].sort(),
+          participantNames: {
+            [profile.uid]: profile.displayName.slice(0, 40),
+            [activePeer.uid]: activePeer.name.slice(0, 40),
+          },
+          participantHandles: {
+            [profile.uid]: profile.username.slice(0, 24),
+            [activePeer.uid]: activePeer.handle.slice(0, 24),
+          },
+          lastMessage: clean.slice(0, 200),
+          lastSenderId: profile.uid,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      await addDoc(collection(db, 'chats', chatId, 'messages'), {
+        senderId: profile.uid,
+        senderName: profile.displayName.slice(0, 40),
+        senderHandle: profile.username.slice(0, 24),
+        text: clean.slice(0, 800),
+        createdAt: serverTimestamp(),
       });
-      setThreads((prev) => [res.thread, ...prev.filter((tr) => tr.id !== res.thread.id)]);
-      setMessages((prev) =>
-        prev.some((m) => m.id === res.message.id) ? prev : [...prev, res.message]
-      );
+
       setMsgText('');
-      window.setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 80);
+
+      // Live inbox notification to recipient
+      try {
+        await addDoc(collection(db, 'users', activePeer.uid, 'notifications'), {
+          title: `${profile.displayName} xabar yozdi`.slice(0, 80),
+          body: clean.slice(0, 200),
+          category: 'social',
+          read: false,
+          createdAt: serverTimestamp(),
+        });
+      } catch {
+        // non-fatal
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Xabar yuborishda xatolik');
+      handleFirestoreError(err, OperationType.WRITE, chatPath);
     } finally {
       setSendingMsg(false);
     }
   };
 
   const sendFriendRequest = async (target: PublicProfile) => {
-    if (!profile) {
+    if (!profile || !auth.currentUser) {
       onRequireAuth();
       return;
     }
     if (target.uid === profile.uid) return;
     try {
-      const res = await apiRequest<{ request: FriendRequest }>('/api/friends/request', {
-        method: 'POST',
-        body: { toUid: target.uid },
+      await addDoc(collection(db, 'friendRequests'), {
+        fromUid: profile.uid,
+        fromName: profile.displayName.slice(0, 40),
+        fromHandle: profile.username.slice(0, 24),
+        toUid: target.uid,
+        toName: target.displayName.slice(0, 40),
+        toHandle: target.username.slice(0, 24),
+        status: 'pending',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
       });
-      setRequests((prev) => [...prev, res.request]);
+      await addDoc(collection(db, 'users', target.uid, 'notifications'), {
+        title: 'Yangi do‘stlik so‘rovi'.slice(0, 80),
+        body: `${profile.displayName} (@${profile.username}) sizga do‘stlik so‘rovi yubordi.`.slice(0, 200),
+        category: 'social',
+        read: false,
+        createdAt: serverTimestamp(),
+      }).catch(() => {});
       onNotify(`@${target.username} foydalanuvchisiga so‘rov yuborildi`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Xatolik');
+      handleFirestoreError(err, OperationType.CREATE, 'friendRequests');
     }
   };
 
   const respondRequest = async (req: FriendRequest, status: 'accepted' | 'declined') => {
-    if (!profile) return;
+    if (!profile || !auth.currentUser) return;
     try {
-      const res = await apiRequest<{ request: FriendRequest }>(`/api/friends/${req.id}/respond`, {
-        method: 'POST',
-        body: { status },
+      await updateDoc(doc(db, 'friendRequests', req.id), {
+        status,
+        updatedAt: serverTimestamp(),
       });
-      setRequests((prev) => prev.map((r) => (r.id === req.id ? res.request : r)));
+      if (status === 'accepted') {
+        await updateDoc(doc(db, 'publicProfiles', profile.uid), {
+          friendsCount: increment(1),
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+        await addDoc(collection(db, 'users', req.fromUid, 'notifications'), {
+          title: 'Do‘stlik qabul qilindi'.slice(0, 80),
+          body: `${profile.displayName} (@${profile.username}) so‘rovingizni qabul qildi.`.slice(0, 200),
+          category: 'social',
+          read: false,
+          createdAt: serverTimestamp(),
+        }).catch(() => {});
+      }
       onNotify(status === 'accepted' ? 'Do‘stlik qabul qilindi!' : 'So‘rov rad etildi');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Xatolik');
+      handleFirestoreError(err, OperationType.UPDATE, `friendRequests/${req.id}`);
     }
   };
 
   const removeRequest = async (req: FriendRequest) => {
     try {
-      await apiRequest(`/api/friends/${req.id}`, { method: 'DELETE' });
-      setRequests((prev) => prev.filter((r) => r.id !== req.id));
+      await deleteDoc(doc(db, 'friendRequests', req.id));
       onNotify('Ro‘yxatdan o‘chirildi');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Xatolik');
+      handleFirestoreError(err, OperationType.DELETE, `friendRequests/${req.id}`);
     }
   };
 
   const createGroup = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!profile) {
+    if (!profile || !auth.currentUser) {
       onRequireAuth();
       return;
     }
@@ -265,37 +423,56 @@ export function SocialView({ profile, lang, onRequireAuth, onNotify }: Props) {
       onNotify('Klub nomi kamida 3 ta belgi bo‘lsin');
       return;
     }
+    const palette = ['#2563EB', '#0F766E', '#D97706', '#DC2626', '#4F46E5'];
+    const accentColor = palette[Math.floor(Math.random() * palette.length)];
     try {
-      const res = await apiRequest<{ group: GroupRecord }>('/api/groups', {
-        method: 'POST',
-        body: { name, description: newGroupDesc.trim() },
+      const ref = await addDoc(collection(db, 'groups'), {
+        name: name.slice(0, 48),
+        description: newGroupDesc.trim().slice(0, 240),
+        ownerId: profile.uid,
+        ownerName: profile.displayName.slice(0, 40),
+        accentColor,
+        membersCount: 1,
+        createdAt: serverTimestamp(),
       });
-      setGroups((prev) => [res.group, ...prev]);
-      setJoinedGroupIds((prev) => new Set(prev).add(res.group.id));
+      await setDoc(doc(db, 'groups', ref.id, 'members', profile.uid), {
+        userId: profile.uid,
+        displayName: profile.displayName.slice(0, 40),
+        role: 'owner',
+        joinedAt: serverTimestamp(),
+      });
+      setJoinedGroupIds((prev) => new Set(prev).add(ref.id));
       setNewGroupName('');
       setNewGroupDesc('');
       setShowGroupForm(false);
       onNotify(`"${name}" klubi ochildi!`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Xatolik');
+      handleFirestoreError(err, OperationType.CREATE, 'groups');
     }
   };
 
   const joinGroup = async (group: GroupRecord) => {
-    if (!profile) {
+    if (!profile || !auth.currentUser) {
       onRequireAuth();
       return;
     }
     if (joinedGroupIds.has(group.id)) return;
     try {
-      const res = await apiRequest<{ group: GroupRecord }>(`/api/groups/${group.id}/join`, {
-        method: 'POST',
+      await setDoc(doc(db, 'groups', group.id, 'members', profile.uid), {
+        userId: profile.uid,
+        displayName: profile.displayName.slice(0, 40),
+        role: 'member',
+        joinedAt: serverTimestamp(),
+      });
+      await updateDoc(doc(db, 'groups', group.id), {
+        membersCount: increment(1),
       });
       setJoinedGroupIds((prev) => new Set(prev).add(group.id));
-      setGroups((prev) => prev.map((g) => (g.id === group.id ? res.group : g)));
       onNotify(`"${group.name}" klubiga qo‘shildingiz!`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Xatolik');
+      handleFirestoreError(err, OperationType.WRITE, `groups/${group.id}`);
     }
   };
 

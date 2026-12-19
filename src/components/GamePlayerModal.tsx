@@ -1,5 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+} from 'firebase/firestore';
+import {
   Bookmark,
   Check,
   Code2,
@@ -19,7 +31,7 @@ import {
   Trophy,
   X,
 } from 'lucide-react';
-import { apiRequest, openRealtimeStream } from '../lib/api';
+import { OperationType, auth, db, handleFirestoreError } from '../lib/firebase';
 import { buildStandaloneGameHtml, sanitizeExternalUrl } from '../lib/downloadGame';
 import { downloadGameCover } from '../lib/downloadCover';
 import { GENRE_META } from '../data/catalog';
@@ -108,63 +120,78 @@ export function GamePlayerModal({
       if (!Number.isFinite(numeric) || numeric < 0 || numeric > 999999999) return;
       onNotify(`Natija qayd etildi: ${Math.floor(numeric)} ball`);
 
-      if (!profile) return;
+      if (!profile || !auth.currentUser) return;
+      const scorePath = `games/${game.id}/scores/${profile.uid}`;
       try {
-        const res = await apiRequest<{ scores: GameScore[] }>(`/api/games/${game.id}/scores`, {
-          method: 'POST',
-          body: { score: Math.floor(numeric) },
+        await setDoc(doc(db, 'games', game.id, 'scores', profile.uid), {
+          userId: profile.uid,
+          displayName: profile.displayName.slice(0, 40),
+          handle: profile.username.slice(0, 24),
+          score: Math.floor(numeric),
+          updatedAt: serverTimestamp(),
         });
-        setScores(res.scores);
       } catch (err) {
         console.warn('Score sync skipped:', err);
+        try {
+          handleFirestoreError(err, OperationType.WRITE, scorePath);
+        } catch {
+          // keep gameplay uninterrupted
+        }
       }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
   }, [game.id, profile, onNotify]);
 
+  // Live Firestore comments & leaderboard scores
   useEffect(() => {
-    let active = true;
-    let closeStream: (() => void) | null = null;
-
-    const loadComments = async () => {
-      try {
-        const res = await apiRequest<{ comments: GameComment[] }>(
-          `/api/games/${game.id}/comments`
+    const commentsPath = `games/${game.id}/comments`;
+    const commentsQuery = query(
+      collection(db, 'games', game.id, 'comments'),
+      orderBy('createdAt', 'desc'),
+      limit(50)
+    );
+    const unsubComments = onSnapshot(
+      commentsQuery,
+      (snap) => {
+        setComments(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<GameComment, 'id'>) }))
         );
-        if (active) setComments(res.comments);
-      } catch (err) {
-        console.warn('Comments read skipped:', err);
-      }
-    };
-
-    const loadScores = async () => {
-      try {
-        const res = await apiRequest<{ scores: GameScore[] }>(`/api/games/${game.id}/scores`);
-        if (active) setScores(res.scores);
-      } catch (err) {
-        console.warn('Scores read skipped:', err);
-      }
-    };
-
-    void loadComments();
-    void loadScores();
-
-    void openRealtimeStream({
-      comments_updated: (payload) => {
-        const p = payload as { gameId?: string };
-        if (p?.gameId === game.id) {
-          void loadComments();
-        }
       },
-    }).then((unsub) => {
-      if (active) closeStream = unsub;
-      else unsub();
-    });
+      (err) => {
+        console.warn('Comments snapshot skipped:', err);
+        try {
+          handleFirestoreError(err, OperationType.LIST, commentsPath);
+        } catch {
+          // ignore
+        }
+      }
+    );
+
+    const scoresPath = `games/${game.id}/scores`;
+    const scoresQuery = query(
+      collection(db, 'games', game.id, 'scores'),
+      orderBy('score', 'desc'),
+      limit(30)
+    );
+    const unsubScores = onSnapshot(
+      scoresQuery,
+      (snap) => {
+        setScores(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<GameScore, 'id'>) })));
+      },
+      (err) => {
+        console.warn('Scores snapshot skipped:', err);
+        try {
+          handleFirestoreError(err, OperationType.LIST, scoresPath);
+        } catch {
+          // ignore
+        }
+      }
+    );
 
     return () => {
-      active = false;
-      closeStream?.();
+      unsubComments();
+      unsubScores();
     };
   }, [game.id]);
 
@@ -188,30 +215,46 @@ export function GamePlayerModal({
 
   const handlePostComment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!profile) {
+    if (!profile || !auth.currentUser) {
       onRequireAuth();
       return;
     }
     const clean = commentText.trim();
     if (!clean) return;
     setSubmitting(true);
+    const commentsPath = `games/${game.id}/comments`;
     try {
-      const res = await apiRequest<{ comment: GameComment; notifiedOwner: boolean }>(
-        `/api/games/${game.id}/comments`,
-        {
-          method: 'POST',
-          body: { text: clean.slice(0, 300), rating },
-        }
-      );
-      setComments((prev) => [res.comment, ...prev.filter((c) => c.id !== res.comment.id)]);
+      await addDoc(collection(db, 'games', game.id, 'comments'), {
+        authorId: profile.uid,
+        authorName: profile.displayName.slice(0, 40),
+        authorHandle: profile.username.slice(0, 24),
+        text: clean.slice(0, 300),
+        rating,
+        createdAt: serverTimestamp(),
+      });
       setCommentText('');
-      if (res.notifiedOwner) {
-        onNotify('Fikringiz saqlandi va muallifga jonli xabar yuborildi!');
+
+      if (game.authorId !== profile.uid) {
+        const notifPath = `users/${game.authorId}/notifications`;
+        try {
+          await addDoc(collection(db, 'users', game.authorId, 'notifications'), {
+            title: `Yangi fikr: ${game.title}`.slice(0, 80),
+            body: `${profile.displayName} (${rating}/5): ${clean}`.slice(0, 200),
+            category: 'game',
+            read: false,
+            createdAt: serverTimestamp(),
+          });
+          onNotify('Fikringiz saqlandi va muallifga jonli xabar yuborildi!');
+        } catch (nErr) {
+          console.warn('Owner notification failed:', nErr);
+          onNotify('Fikringiz saqlandi.');
+        }
       } else {
         onNotify('O‘z loyihangizga fikr qoldirildi (boshqalar yozsa sizga xabar keladi).');
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Izoh yuborishda xatolik');
+      handleFirestoreError(err, OperationType.CREATE, commentsPath);
     } finally {
       setSubmitting(false);
     }
@@ -378,7 +421,7 @@ export function GamePlayerModal({
           {/* Right Panel */}
           <aside className="lg:col-span-4 border-t lg:border-t-0 lg:border-l border-slate-200 dark:border-slate-800 flex flex-col overflow-hidden bg-white dark:bg-slate-900">
             <div className="p-4 border-b border-slate-200 dark:border-slate-800 space-y-2.5">
-              {/* Purchase Banner for paid games (playing is free, buying unlocks ownership/code/download) */}
+              {/* Purchase Banner for paid games */}
               {price > 0 && !hasOwnership && (
                 <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-2">
                   <p className="text-[11px] text-amber-800 dark:text-amber-200 leading-snug">
@@ -643,15 +686,13 @@ export function GamePlayerModal({
                                 <button
                                   type="button"
                                   onClick={async () => {
+                                    const commentPath = `games/${game.id}/comments/${c.id}`;
                                     try {
-                                      await apiRequest(
-                                        `/api/games/${game.id}/comments/${c.id}`,
-                                        { method: 'DELETE' }
-                                      );
-                                      setComments((prev) => prev.filter((item) => item.id !== c.id));
+                                      await deleteDoc(doc(db, 'games', game.id, 'comments', c.id));
                                       onNotify('Izoh o‘chirildi');
                                     } catch (err) {
                                       onNotify(err instanceof Error ? err.message : 'Xatolik');
+                                      handleFirestoreError(err, OperationType.DELETE, commentPath);
                                     }
                                   }}
                                   className="text-slate-400 hover:text-rose-600"

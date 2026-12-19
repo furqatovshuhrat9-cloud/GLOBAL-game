@@ -1,0 +1,322 @@
+{
+  "entities": {
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Roblox-style public creator and player profile with no PII",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 3, "maxLength": 24, "pattern": "^[a-zA-Z0-9_]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "bio": { "type": "string", "maxLength": 240 },
+        "statusMessage": { "type": "string", "maxLength": 100 },
+        "country": { "type": "string", "maxLength": 40 },
+        "avatarConfig": { "type": "object" },
+        "level": { "type": "number" },
+        "xp": { "type": "number" },
+        "gamesCount": { "type": "number" },
+        "friendsCount": { "type": "number" },
+        "followersCount": { "type": "number" },
+        "badges": { "type": "array" },
+        "equippedItems": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "displayName", "bio", "avatarConfig", "level", "xp", "gamesCount", "friendsCount", "badges", "createdAt", "updatedAt"]
+    },
+    "PrivateAccount": {
+      "title": "PrivateAccount",
+      "description": "Owner-only account settings, wallet, and PII",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 160 },
+        "forgeCoins": { "type": "number" },
+        "lastDailyClaim": { "type": "string", "maxLength": 20 },
+        "privacyProfile": { "type": "string", "enum": ["public", "friends", "private"] },
+        "privacyMessages": { "type": "string", "enum": ["everyone", "friends", "nobody"] },
+        "privacyInventory": { "type": "string", "enum": ["public", "friends", "private"] },
+        "parentalMode": { "type": "boolean" },
+        "soundEnabled": { "type": "boolean" },
+        "themeMode": { "type": "string", "enum": ["light", "dark"] },
+        "preferredLang": { "type": "string", "enum": ["uz", "en", "ru"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "forgeCoins", "lastDailyClaim", "privacyProfile", "privacyMessages", "privacyInventory", "parentalMode", "soundEnabled", "themeMode", "preferredLang", "updatedAt"]
+    },
+    "Game": {
+      "title": "Game",
+      "description": "User-created playable HTML5/Canvas/JS game stored in the global database",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "description": { "type": "string", "maxLength": 400 },
+        "genre": { "type": "string", "enum": ["arcade", "obby", "racing", "strategy", "puzzle", "action", "adventure", "shooter", "rpg", "simulation", "sports", "horror", "music", "education", "sandbox", "survival", "website", "tool", "other"] },
+        "itemType": { "type": "string", "enum": ["game", "website"] },
+        "sourceMode": { "type": "string", "enum": ["code", "link"] },
+        "externalUrl": { "type": "string", "maxLength": 500 },
+        "coverKey": { "type": "string", "maxLength": 64 },
+        "coverDataUrl": { "type": "string", "maxLength": 140000 },
+        "accentColor": { "type": "string", "maxLength": 16 },
+        "code": { "type": "string", "minLength": 10, "maxLength": 180000 },
+        "controlsHint": { "type": "string", "maxLength": 160 },
+        "authorId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "maxLength": 40 },
+        "authorHandle": { "type": "string", "maxLength": 24 },
+        "visibility": { "type": "string", "enum": ["public", "private"] },
+        "mobileReady": { "type": "boolean" },
+        "price": { "type": "number" },
+        "qualityScore": { "type": "number" },
+        "playsCount": { "type": "number" },
+        "likesCount": { "type": "number" },
+        "favoritesCount": { "type": "number" },
+        "downloadsCount": { "type": "number" },
+        "version": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "description", "genre", "coverKey", "accentColor", "code", "controlsHint", "authorId", "authorName", "authorHandle", "visibility", "mobileReady", "playsCount", "likesCount", "favoritesCount", "downloadsCount", "version", "createdAt", "updatedAt"]
+    },
+    "GameLike": {
+      "title": "GameLike",
+      "description": "Per-user like record on a game",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "createdAt"]
+    },
+    "GameComment": {
+      "title": "GameComment",
+      "description": "Player review/comment on a game",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string", "maxLength": 128 },
+        "authorName": { "type": "string", "maxLength": 40 },
+        "authorHandle": { "type": "string", "maxLength": 24 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "rating": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorId", "authorName", "authorHandle", "text", "rating", "createdAt"]
+    },
+    "GameScore": {
+      "title": "GameScore",
+      "description": "Player personal best score for a game leaderboard",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 40 },
+        "handle": { "type": "string", "maxLength": 24 },
+        "score": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "displayName", "handle", "score", "updatedAt"]
+    },
+    "FavoriteGame": {
+      "title": "FavoriteGame",
+      "description": "User bookmarked game entry",
+      "type": "object",
+      "properties": {
+        "gameId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 64 },
+        "genre": { "type": "string", "maxLength": 24 },
+        "coverKey": { "type": "string", "maxLength": 64 },
+        "authorName": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["gameId", "title", "genre", "coverKey", "authorName", "createdAt"]
+    },
+    "PurchasedGame": {
+      "title": "PurchasedGame",
+      "description": "Game purchased by a user using virtual ForgeCoins",
+      "type": "object",
+      "properties": {
+        "gameId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 64 },
+        "price": { "type": "number" },
+        "authorName": { "type": "string", "maxLength": 40 },
+        "purchasedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["gameId", "title", "price", "authorName", "purchasedAt"]
+    },
+    "InventoryItem": {
+      "title": "InventoryItem",
+      "description": "Owned avatar cosmetic, hair, face, clothes, shoes, hat, aura, or studio pack",
+      "type": "object",
+      "properties": {
+        "itemId": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 60 },
+        "category": { "type": "string", "enum": ["hat", "hair", "face", "shirt", "pants", "shoes", "accessory", "aura", "studio"] },
+        "price": { "type": "number" },
+        "purchasedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["itemId", "name", "category", "price", "purchasedAt"]
+    },
+    "CoinTransaction": {
+      "title": "CoinTransaction",
+      "description": "Ledger entry for ForgeCoins wallet activity",
+      "type": "object",
+      "properties": {
+        "amount": { "type": "number" },
+        "type": { "type": "string", "enum": ["daily", "shop", "publish", "achievement", "welcome"] },
+        "description": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["amount", "type", "description", "createdAt"]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "User inbox notification",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 80 },
+        "body": { "type": "string", "maxLength": 200 },
+        "category": { "type": "string", "enum": ["social", "game", "reward", "system"] },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "body", "category", "read", "createdAt"]
+    },
+    "FriendRequest": {
+      "title": "FriendRequest",
+      "description": "Friend connection between two users",
+      "type": "object",
+      "properties": {
+        "fromUid": { "type": "string", "maxLength": 128 },
+        "fromName": { "type": "string", "maxLength": 40 },
+        "fromHandle": { "type": "string", "maxLength": 24 },
+        "toUid": { "type": "string", "maxLength": 128 },
+        "toName": { "type": "string", "maxLength": 40 },
+        "toHandle": { "type": "string", "maxLength": 24 },
+        "status": { "type": "string", "enum": ["pending", "accepted", "declined"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromUid", "fromName", "fromHandle", "toUid", "toName", "toHandle", "status", "createdAt", "updatedAt"]
+    },
+    "Group": {
+      "title": "Group",
+      "description": "Developer clan or gaming community group",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 3, "maxLength": 48 },
+        "description": { "type": "string", "maxLength": 240 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "ownerName": { "type": "string", "maxLength": 40 },
+        "accentColor": { "type": "string", "maxLength": 16 },
+        "membersCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "description", "ownerId", "ownerName", "accentColor", "membersCount", "createdAt"]
+    },
+    "GroupMember": {
+      "title": "GroupMember",
+      "description": "Membership record inside a community group",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 40 },
+        "role": { "type": "string", "enum": ["owner", "member"] },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "displayName", "role", "joinedAt"]
+    },
+    "ChatThread": {
+      "title": "ChatThread",
+      "description": "Direct messaging conversation between two users",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "participants": { "type": "array" },
+        "participantNames": { "type": "object" },
+        "participantHandles": { "type": "object" },
+        "lastMessage": { "type": "string", "maxLength": 200 },
+        "lastSenderId": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "participants", "participantNames", "participantHandles", "lastMessage", "lastSenderId", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Individual message inside a direct chat thread",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string", "maxLength": 128 },
+        "senderName": { "type": "string", "maxLength": 40 },
+        "senderHandle": { "type": "string", "maxLength": 24 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 800 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderId", "senderName", "senderHandle", "text", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/publicProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Public Roblox-style player profiles (no PII)"
+    },
+    "/privateAccounts/{userId}": {
+      "schema": { "$ref": "#/entities/PrivateAccount" },
+      "description": "Owner-only wallet, privacy settings, and email"
+    },
+    "/games/{gameId}": {
+      "schema": { "$ref": "#/entities/Game" },
+      "description": "Global database of playable user-created games"
+    },
+    "/games/{gameId}/likes/{userId}": {
+      "schema": { "$ref": "#/entities/GameLike" },
+      "description": "Per-user game likes"
+    },
+    "/games/{gameId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/GameComment" },
+      "description": "Game reviews and comments"
+    },
+    "/games/{gameId}/scores/{userId}": {
+      "schema": { "$ref": "#/entities/GameScore" },
+      "description": "Leaderboard best scores per game"
+    },
+    "/users/{userId}/favorites/{gameId}": {
+      "schema": { "$ref": "#/entities/FavoriteGame" },
+      "description": "Owner-only bookmarked games"
+    },
+    "/users/{userId}/purchasedGames/{gameId}": {
+      "schema": { "$ref": "#/entities/PurchasedGame" },
+      "description": "Owner-only games purchased with ForgeCoins"
+    },
+    "/users/{userId}/inventory/{itemId}": {
+      "schema": { "$ref": "#/entities/InventoryItem" },
+      "description": "Owned avatar items and studio packs"
+    },
+    "/users/{userId}/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/CoinTransaction" },
+      "description": "ForgeCoins wallet transaction history"
+    },
+    "/users/{userId}/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/NotificationItem" },
+      "description": "Personal notifications inbox"
+    },
+    "/friendRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/FriendRequest" },
+      "description": "Friend invitations and accepted friendships"
+    },
+    "/groups/{groupId}": {
+      "schema": { "$ref": "#/entities/Group" },
+      "description": "Developer clans and gaming groups"
+    },
+    "/groups/{groupId}/members/{userId}": {
+      "schema": { "$ref": "#/entities/GroupMember" },
+      "description": "Group membership roster"
+    },
+    "/chats/{chatId}": {
+      "schema": { "$ref": "#/entities/ChatThread" },
+      "description": "Direct messaging threads between two players"
+    },
+    "/chats/{chatId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Real-time chat messages inside a thread"
+    }
+  }
+}

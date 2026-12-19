@@ -1,0 +1,359 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function validId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function inc() {
+      return request.resource.data;
+    }
+    function cur() {
+      return resource.data;
+    }
+    function signedIn() {
+      return request.auth != null;
+    }
+    function owner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+    function optStr(obj, k, maxLen) {
+      return !(k in obj) || (obj[k] is string && obj[k].size() <= maxLen);
+    }
+    function optNum(obj, k, minVal, maxVal) {
+      return !(k in obj) || (obj[k] is number && obj[k] >= minVal && obj[k] <= maxVal);
+    }
+    function validAvatar(c) {
+      return c is map
+        && c.keys().hasOnly(['bodyType', 'skinColor', 'hairColor', 'hairStyle', 'shirtColor', 'pantsColor', 'shoesColor', 'hat', 'accessory', 'aura', 'face'])
+        && optStr(c, 'bodyType', 16)
+        && optStr(c, 'skinColor', 16)
+        && optStr(c, 'hairColor', 16)
+        && optStr(c, 'hairStyle', 32)
+        && optStr(c, 'shirtColor', 16)
+        && optStr(c, 'pantsColor', 16)
+        && optStr(c, 'shoesColor', 16)
+        && optStr(c, 'hat', 40)
+        && optStr(c, 'accessory', 40)
+        && optStr(c, 'aura', 40)
+        && optStr(c, 'face', 40);
+    }
+    function oneStep(k, canSub) {
+      return inc().diff(cur()).affectedKeys().hasOnly([k])
+        && (inc()[k] == cur()[k] + 1 || (canSub && inc()[k] == cur()[k] - 1 && inc()[k] >= 0));
+    }
+
+    function okProfile(d) {
+      return d.keys().hasAll(['uid', 'username', 'displayName', 'bio', 'avatarConfig', 'level', 'xp', 'gamesCount', 'friendsCount', 'badges', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['uid', 'username', 'displayName', 'bio', 'statusMessage', 'country', 'avatarConfig', 'level', 'xp', 'gamesCount', 'friendsCount', 'followersCount', 'badges', 'equippedItems', 'createdAt', 'updatedAt'])
+        && validId(d.uid)
+        && d.username is string && d.username.size() >= 3 && d.username.size() <= 24 && d.username.matches('^[a-zA-Z0-9_]+$')
+        && d.displayName is string && d.displayName.size() >= 1 && d.displayName.size() <= 40
+        && d.bio is string && d.bio.size() <= 240
+        && optStr(d, 'statusMessage', 100)
+        && optStr(d, 'country', 40)
+        && validAvatar(d.avatarConfig)
+        && d.level is number && d.level >= 1 && d.level <= 999
+        && d.xp is number && d.xp >= 0 && d.xp <= 10000000
+        && d.gamesCount is number && d.gamesCount >= 0
+        && d.friendsCount is number && d.friendsCount >= 0
+        && (!('followersCount' in d) || (d.followersCount is number && d.followersCount >= 0))
+        && d.badges is list && d.badges.size() <= 40 && (d.badges.size() == 0 || d.badges[0] is string)
+        && (!('equippedItems' in d) || (d.equippedItems is list && d.equippedItems.size() <= 60 && (d.equippedItems.size() == 0 || d.equippedItems[0] is string)))
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function okAccount(d) {
+      return d.keys().hasAll(['uid', 'email', 'forgeCoins', 'lastDailyClaim', 'privacyProfile', 'privacyMessages', 'privacyInventory', 'parentalMode', 'soundEnabled', 'themeMode', 'preferredLang', 'updatedAt'])
+        && d.keys().hasOnly(['uid', 'email', 'forgeCoins', 'lastDailyClaim', 'privacyProfile', 'privacyMessages', 'privacyInventory', 'parentalMode', 'soundEnabled', 'themeMode', 'preferredLang', 'updatedAt'])
+        && validId(d.uid)
+        && d.email is string && d.email.size() <= 160
+        && d.forgeCoins is number && d.forgeCoins >= 0 && d.forgeCoins <= 1000000
+        && d.lastDailyClaim is string && d.lastDailyClaim.size() <= 20
+        && d.privacyProfile in ['public', 'friends', 'private']
+        && d.privacyMessages in ['everyone', 'friends', 'nobody']
+        && d.privacyInventory in ['public', 'friends', 'private']
+        && d.parentalMode is bool
+        && d.soundEnabled is bool
+        && d.themeMode in ['light', 'dark']
+        && d.preferredLang in ['uz', 'en', 'ru']
+        && d.updatedAt is timestamp;
+    }
+
+    function okGame(d) {
+      return d.keys().hasAll(['id', 'title', 'description', 'genre', 'coverKey', 'accentColor', 'code', 'controlsHint', 'authorId', 'authorName', 'authorHandle', 'visibility', 'mobileReady', 'playsCount', 'likesCount', 'favoritesCount', 'downloadsCount', 'version', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['id', 'title', 'description', 'genre', 'itemType', 'sourceMode', 'externalUrl', 'coverKey', 'coverDataUrl', 'accentColor', 'code', 'controlsHint', 'authorId', 'authorName', 'authorHandle', 'visibility', 'mobileReady', 'price', 'qualityScore', 'playsCount', 'likesCount', 'favoritesCount', 'downloadsCount', 'version', 'createdAt', 'updatedAt'])
+        && validId(d.id)
+        && d.title is string && d.title.size() >= 2 && d.title.size() <= 64
+        && d.description is string && d.description.size() <= 400
+        && d.genre in ['arcade', 'obby', 'racing', 'strategy', 'puzzle', 'action', 'adventure', 'shooter', 'rpg', 'simulation', 'sports', 'horror', 'music', 'education', 'sandbox', 'survival', 'website', 'tool', 'other']
+        && (!('itemType' in d) || d.itemType in ['game', 'website'])
+        && (!('sourceMode' in d) || d.sourceMode in ['code', 'link'])
+        && (!('externalUrl' in d) || d.externalUrl == '' || (d.externalUrl is string && d.externalUrl.size() <= 500 && d.externalUrl.matches('^https?://.+')))
+        && d.coverKey is string && d.coverKey.size() <= 64
+        && optStr(d, 'coverDataUrl', 140000)
+        && d.accentColor is string && d.accentColor.size() <= 16
+        && d.code is string && d.code.size() >= 10 && d.code.size() <= 180000
+        && d.controlsHint is string && d.controlsHint.size() <= 160
+        && validId(d.authorId)
+        && d.authorName is string && d.authorName.size() >= 1 && d.authorName.size() <= 40
+        && d.authorHandle is string && d.authorHandle.size() >= 1 && d.authorHandle.size() <= 24
+        && d.visibility in ['public', 'private']
+        && d.mobileReady is bool
+        && optNum(d, 'price', 0, 5000)
+        && optNum(d, 'qualityScore', 0, 100)
+        && d.playsCount is number && d.playsCount >= 0
+        && d.likesCount is number && d.likesCount >= 0
+        && d.favoritesCount is number && d.favoritesCount >= 0
+        && d.downloadsCount is number && d.downloadsCount >= 0
+        && d.version is number && d.version >= 1
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    match /publicProfiles/{uid} {
+      allow get: if validId(uid);
+      allow list: if true;
+      allow create: if owner(uid) && validId(uid) && okProfile(inc())
+        && inc().uid == request.auth.uid && inc().level == 1 && inc().xp == 0
+        && inc().gamesCount == 0 && inc().friendsCount == 0
+        && inc().createdAt == request.time && inc().updatedAt == request.time;
+      allow update: if owner(uid) && validId(uid) && okProfile(inc())
+        && inc().uid == cur().uid && inc().createdAt == cur().createdAt
+        && inc().updatedAt == request.time
+        && inc().diff(cur()).affectedKeys().hasOnly(['username', 'displayName', 'bio', 'statusMessage', 'country', 'avatarConfig', 'level', 'xp', 'gamesCount', 'friendsCount', 'badges', 'equippedItems', 'updatedAt']);
+    }
+
+    match /privateAccounts/{uid} {
+      allow get: if owner(uid) && validId(uid);
+      allow create: if owner(uid) && validId(uid) && okAccount(inc())
+        && inc().uid == request.auth.uid && inc().forgeCoins == 0
+        && inc().updatedAt == request.time;
+      allow update: if owner(uid) && validId(uid) && okAccount(inc())
+        && inc().uid == cur().uid && inc().updatedAt == request.time
+        && (
+          inc().diff(cur()).affectedKeys().hasOnly(['privacyProfile', 'privacyMessages', 'privacyInventory', 'parentalMode', 'soundEnabled', 'themeMode', 'preferredLang', 'updatedAt'])
+          || (inc().diff(cur()).affectedKeys().hasOnly(['forgeCoins', 'lastDailyClaim', 'updatedAt'])
+            && inc().forgeCoins - cur().forgeCoins <= 600
+            && cur().forgeCoins - inc().forgeCoins <= 5000)
+        );
+    }
+
+    match /games/{gid} {
+      allow get: if validId(gid) && (cur().visibility == 'public' || (signedIn() && cur().authorId == request.auth.uid));
+      allow list: if cur().visibility == 'public' || (signedIn() && cur().authorId == request.auth.uid);
+      allow create: if signedIn() && validId(gid) && okGame(inc())
+        && inc().id == gid && inc().authorId == request.auth.uid
+        && inc().playsCount == 0 && inc().likesCount == 0
+        && inc().favoritesCount == 0 && inc().downloadsCount == 0
+        && inc().version == 1 && inc().createdAt == request.time && inc().updatedAt == request.time;
+      allow update: if signedIn() && validId(gid) && okGame(inc())
+        && inc().id == cur().id && inc().authorId == cur().authorId && inc().createdAt == cur().createdAt
+        && (
+          (cur().authorId == request.auth.uid && inc().updatedAt == request.time
+            && inc().diff(cur()).affectedKeys().hasOnly(['title', 'description', 'genre', 'itemType', 'sourceMode', 'externalUrl', 'coverKey', 'coverDataUrl', 'accentColor', 'code', 'controlsHint', 'visibility', 'mobileReady', 'price', 'qualityScore', 'version', 'updatedAt']))
+          || (cur().visibility == 'public' && (oneStep('playsCount', false) || oneStep('downloadsCount', false) || oneStep('likesCount', true) || oneStep('favoritesCount', true)))
+        );
+      allow delete: if signedIn() && validId(gid) && cur().authorId == request.auth.uid;
+
+      match /likes/{uid} {
+        allow get: if validId(gid) && validId(uid);
+        allow list: if signedIn() && cur().userId == request.auth.uid;
+        allow create: if owner(uid) && validId(gid) && validId(uid)
+          && inc().keys().hasAll(['userId', 'createdAt']) && inc().keys().hasOnly(['userId', 'createdAt'])
+          && inc().userId == request.auth.uid && inc().createdAt == request.time
+          && exists(/databases/$(database)/documents/games/$(gid));
+        allow delete: if owner(uid) && validId(gid) && validId(uid);
+      }
+
+      match /comments/{cid} {
+        allow list: if true;
+        allow get: if validId(gid) && validId(cid);
+        allow create: if signedIn() && validId(gid) && validId(cid)
+          && inc().keys().hasAll(['authorId', 'authorName', 'authorHandle', 'text', 'rating', 'createdAt'])
+          && inc().keys().hasOnly(['authorId', 'authorName', 'authorHandle', 'text', 'rating', 'createdAt'])
+          && inc().authorId == request.auth.uid
+          && inc().authorName is string && inc().authorName.size() <= 40
+          && inc().authorHandle is string && inc().authorHandle.size() <= 24
+          && inc().text is string && inc().text.size() >= 1 && inc().text.size() <= 300
+          && inc().rating is number && inc().rating >= 1 && inc().rating <= 5
+          && inc().createdAt == request.time
+          && exists(/databases/$(database)/documents/games/$(gid));
+        allow delete: if signedIn() && validId(gid) && validId(cid) && cur().authorId == request.auth.uid;
+      }
+
+      match /scores/{uid} {
+        allow list: if true;
+        allow get: if validId(gid) && validId(uid);
+        allow create, update: if owner(uid) && validId(gid) && validId(uid)
+          && inc().keys().hasAll(['userId', 'displayName', 'handle', 'score', 'updatedAt'])
+          && inc().keys().hasOnly(['userId', 'displayName', 'handle', 'score', 'updatedAt'])
+          && inc().userId == request.auth.uid
+          && inc().displayName is string && inc().displayName.size() <= 40
+          && inc().handle is string && inc().handle.size() <= 24
+          && inc().score is number && inc().score >= 0 && inc().score <= 999999999
+          && inc().updatedAt == request.time
+          && exists(/databases/$(database)/documents/games/$(gid));
+      }
+    }
+
+    match /users/{uid} {
+      match /favorites/{gid} {
+        allow list: if owner(uid);
+        allow get: if owner(uid) && validId(gid);
+        allow create: if owner(uid) && validId(gid)
+          && inc().keys().hasAll(['gameId', 'title', 'genre', 'coverKey', 'authorName', 'createdAt'])
+          && inc().keys().hasOnly(['gameId', 'title', 'genre', 'coverKey', 'authorName', 'createdAt'])
+          && validId(inc().gameId) && inc().title is string && inc().title.size() <= 64
+          && inc().genre is string && inc().genre.size() <= 24
+          && inc().coverKey is string && inc().coverKey.size() <= 64
+          && inc().authorName is string && inc().authorName.size() <= 40
+          && inc().createdAt == request.time;
+        allow delete: if owner(uid) && validId(gid);
+      }
+      match /purchasedGames/{gid} {
+        allow list: if owner(uid);
+        allow get: if owner(uid) && validId(gid);
+        allow create: if owner(uid) && validId(gid)
+          && inc().keys().hasAll(['gameId', 'title', 'price', 'authorName', 'purchasedAt'])
+          && inc().keys().hasOnly(['gameId', 'title', 'price', 'authorName', 'purchasedAt'])
+          && validId(inc().gameId)
+          && inc().title is string && inc().title.size() <= 64
+          && inc().price is number && inc().price >= 0 && inc().price <= 5000
+          && inc().authorName is string && inc().authorName.size() <= 40
+          && inc().purchasedAt == request.time;
+      }
+      match /inventory/{itemId} {
+        allow list: if owner(uid);
+        allow get: if owner(uid) && validId(itemId);
+        allow create: if owner(uid) && validId(itemId)
+          && inc().keys().hasAll(['itemId', 'name', 'category', 'price', 'purchasedAt'])
+          && inc().keys().hasOnly(['itemId', 'name', 'category', 'price', 'purchasedAt'])
+          && validId(inc().itemId) && inc().name is string && inc().name.size() <= 60
+          && inc().category in ['hat', 'hair', 'face', 'shirt', 'pants', 'shoes', 'accessory', 'aura', 'studio']
+          && inc().price is number && inc().price >= 0 && inc().price <= 50000
+          && inc().purchasedAt == request.time;
+      }
+      match /transactions/{txId} {
+        allow list: if owner(uid);
+        allow get: if owner(uid) && validId(txId);
+        allow create: if owner(uid) && validId(txId)
+          && inc().keys().hasAll(['amount', 'type', 'description', 'createdAt'])
+          && inc().keys().hasOnly(['amount', 'type', 'description', 'createdAt'])
+          && inc().amount is number && inc().amount >= -50000 && inc().amount <= 5000
+          && inc().type in ['daily', 'shop', 'publish', 'achievement', 'welcome']
+          && inc().description is string && inc().description.size() <= 120
+          && inc().createdAt == request.time;
+      }
+      match /notifications/{nid} {
+        allow list: if owner(uid);
+        allow get: if owner(uid) && validId(nid);
+        allow create: if signedIn() && validId(nid)
+          && inc().keys().hasAll(['title', 'body', 'category', 'read', 'createdAt'])
+          && inc().keys().hasOnly(['title', 'body', 'category', 'read', 'createdAt'])
+          && inc().title is string && inc().title.size() <= 80
+          && inc().body is string && inc().body.size() <= 200
+          && inc().category in ['social', 'game', 'reward', 'system']
+          && inc().read is bool && inc().createdAt == request.time;
+        allow update: if owner(uid) && validId(nid)
+          && inc().diff(cur()).affectedKeys().hasOnly(['read'])
+          && inc().read is bool;
+        allow delete: if owner(uid) && validId(nid);
+      }
+    }
+
+    match /friendRequests/{rid} {
+      allow get: if signedIn() && validId(rid) && (cur().fromUid == request.auth.uid || cur().toUid == request.auth.uid);
+      allow list: if signedIn() && (cur().fromUid == request.auth.uid || cur().toUid == request.auth.uid);
+      allow create: if signedIn() && validId(rid)
+        && inc().keys().hasAll(['fromUid', 'fromName', 'fromHandle', 'toUid', 'toName', 'toHandle', 'status', 'createdAt', 'updatedAt'])
+        && inc().keys().hasOnly(['fromUid', 'fromName', 'fromHandle', 'toUid', 'toName', 'toHandle', 'status', 'createdAt', 'updatedAt'])
+        && validId(inc().fromUid) && validId(inc().toUid) && inc().fromUid != inc().toUid
+        && inc().fromUid == request.auth.uid && inc().status == 'pending'
+        && inc().fromName is string && inc().fromName.size() <= 40
+        && inc().fromHandle is string && inc().fromHandle.size() <= 24
+        && inc().toName is string && inc().toName.size() <= 40
+        && inc().toHandle is string && inc().toHandle.size() <= 24
+        && inc().createdAt == request.time && inc().updatedAt == request.time;
+      allow update: if signedIn() && validId(rid)
+        && cur().status == 'pending' && cur().toUid == request.auth.uid
+        && inc().status in ['accepted', 'declined']
+        && inc().updatedAt == request.time
+        && inc().diff(cur()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if signedIn() && validId(rid) && (cur().fromUid == request.auth.uid || cur().toUid == request.auth.uid);
+    }
+
+    match /groups/{gid} {
+      allow list: if true;
+      allow get: if validId(gid);
+      allow create: if signedIn() && validId(gid)
+        && inc().keys().hasAll(['name', 'description', 'ownerId', 'ownerName', 'accentColor', 'membersCount', 'createdAt'])
+        && inc().keys().hasOnly(['name', 'description', 'ownerId', 'ownerName', 'accentColor', 'membersCount', 'createdAt'])
+        && inc().ownerId == request.auth.uid && inc().membersCount == 1
+        && inc().name is string && inc().name.size() >= 3 && inc().name.size() <= 48
+        && inc().description is string && inc().description.size() <= 240
+        && inc().ownerName is string && inc().ownerName.size() <= 40
+        && inc().accentColor is string && inc().accentColor.size() <= 16
+        && inc().createdAt == request.time;
+      allow update: if signedIn() && validId(gid)
+        && inc().ownerId == cur().ownerId && inc().createdAt == cur().createdAt
+        && oneStep('membersCount', true);
+
+      match /members/{uid} {
+        allow list: if true;
+        allow get: if validId(gid) && validId(uid);
+        allow create: if owner(uid) && validId(gid) && validId(uid)
+          && inc().keys().hasAll(['userId', 'displayName', 'role', 'joinedAt'])
+          && inc().keys().hasOnly(['userId', 'displayName', 'role', 'joinedAt'])
+          && inc().userId == request.auth.uid
+          && inc().displayName is string && inc().displayName.size() <= 40
+          && inc().role in ['owner', 'member']
+          && inc().joinedAt == request.time
+          && exists(/databases/$(database)/documents/groups/$(gid));
+        allow delete: if owner(uid) && validId(gid) && validId(uid);
+      }
+    }
+
+    match /chats/{chatId} {
+      allow get: if signedIn() && validId(chatId) && request.auth.uid in cur().participants;
+      allow list: if signedIn() && request.auth.uid in cur().participants;
+      allow create: if signedIn() && validId(chatId)
+        && inc().keys().hasAll(['id', 'participants', 'participantNames', 'participantHandles', 'lastMessage', 'lastSenderId', 'updatedAt'])
+        && inc().keys().hasOnly(['id', 'participants', 'participantNames', 'participantHandles', 'lastMessage', 'lastSenderId', 'updatedAt'])
+        && inc().id == chatId
+        && inc().participants is list && inc().participants.size() == 2
+        && inc().participants[0] is string && inc().participants[1] is string
+        && inc().participantNames is map && inc().participantHandles is map
+        && request.auth.uid in inc().participants
+        && inc().lastSenderId == request.auth.uid
+        && inc().lastMessage is string && inc().lastMessage.size() <= 200
+        && inc().updatedAt == request.time;
+      allow update: if signedIn() && validId(chatId)
+        && request.auth.uid in cur().participants
+        && inc().diff(cur()).affectedKeys().hasOnly(['lastMessage', 'lastSenderId', 'updatedAt'])
+        && inc().lastSenderId == request.auth.uid
+        && inc().lastMessage is string && inc().lastMessage.size() <= 200
+        && inc().updatedAt == request.time;
+
+      match /messages/{msgId} {
+        allow get, list: if signedIn() && validId(chatId)
+          && exists(/databases/$(database)/documents/chats/$(chatId))
+          && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+        allow create: if signedIn() && validId(chatId) && validId(msgId)
+          && exists(/databases/$(database)/documents/chats/$(chatId))
+          && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants
+          && inc().keys().hasAll(['senderId', 'senderName', 'senderHandle', 'text', 'createdAt'])
+          && inc().keys().hasOnly(['senderId', 'senderName', 'senderHandle', 'text', 'createdAt'])
+          && inc().senderId == request.auth.uid
+          && inc().senderName is string && inc().senderName.size() <= 40
+          && inc().senderHandle is string && inc().senderHandle.size() <= 24
+          && inc().text is string && inc().text.size() >= 1 && inc().text.size() <= 800
+          && inc().createdAt == request.time;
+      }
+    }
+  }
+}

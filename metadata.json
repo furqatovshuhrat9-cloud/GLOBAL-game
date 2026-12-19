@@ -1,0 +1,6 @@
+{
+  "name": "BloxForge",
+  "description": "Butun dunyo o‘yinlar bazasi, kod yozib o‘yin yaratish studiyasi, telefonga yuklab olish va Roblox’dagidek boy shaxsiy akkount platformasi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
